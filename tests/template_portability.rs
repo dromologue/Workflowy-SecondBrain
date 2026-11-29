@@ -29,7 +29,7 @@ fn read_template(rel: &str) -> String {
 /// The shipped skill template at `templates/skills/wflow/SKILL.md` must
 /// not contain any machine-specific path that would silently route a
 /// new user's data into the original author's filesystem layout. The
-/// 2026-05-03 incident: a hardcoded `/Users/dromologue/code` reference
+/// 2026-05-03 incident: a hardcoded `/Users/justinarbuckle/code` reference
 /// in the user's local skill copy made an autonomous session scaffold
 /// `~/code/SecondBrain/` instead of reading `$SECONDBRAIN_DIR` — the
 /// template was already clean, but a regression there would re-ship
