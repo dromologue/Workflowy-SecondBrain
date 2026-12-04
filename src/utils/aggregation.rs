@@ -132,22 +132,33 @@ pub fn compute_upcoming(
 }
 
 /// Recently-modified nodes within the last `hours_ago` window, newest
-/// first, capped at `limit`. `now_ms` taken as a parameter so tests
+/// first, capped at `limit`. `now_secs` taken as a parameter so tests
 /// can pass arbitrary timestamps; production passes
-/// `chrono::Utc::now().timestamp_millis()`.
+/// `chrono::Utc::now().timestamp()`.
+///
+/// **UNITS: SECONDS.** The Workflowy API returns `createdAt`,
+/// `modifiedAt` and `completedAt` as unix SECONDS (re-measured against
+/// production 2026-12-04). Until this release the helper took `now_ms`
+/// and built its cutoff in milliseconds, so it compared a ten-digit
+/// timestamp against a thirteen-digit floor, every node fell below it, and
+/// `get_recent_changes` / `daily_review`'s recent bucket /
+/// `get_project_summary`'s `recently_modified` returned nothing for every
+/// window, without erroring. The fixtures were milliseconds too, which is
+/// how a closed loop that never met the API survived. A caller passing
+/// milliseconds here reintroduces exactly that silence.
 pub fn compute_recent_changes(
     nodes: &[WorkflowyNode],
-    now_ms: i64,
+    now_secs: i64,
     hours_ago: i64,
     limit: usize,
 ) -> Vec<Value> {
     let map = build_node_map(nodes);
-    let cutoff_ms = now_ms - hours_ago * 60 * 60 * 1_000;
+    let cutoff_secs = now_secs - hours_ago * 60 * 60;
     let mut hits: Vec<Value> = nodes
         .iter()
         .filter_map(|n| {
             let ts = n.last_modified?;
-            if ts < cutoff_ms {
+            if ts < cutoff_secs {
                 return None;
             }
             Some(node_entry(
@@ -163,6 +174,37 @@ pub fn compute_recent_changes(
     hits.sort_by(|a, b| b["modifiedAt"].as_i64().cmp(&a["modifiedAt"].as_i64()));
     hits.truncate(limit);
     hits
+}
+
+/// The `since` answer, shared by the MCP tool and `wflow-do since`.
+///
+/// `threshold` is the caller's raw value. The public parameter is named in
+/// milliseconds (`timestamp_unix_ms`), but the API reports `modifiedAt` in
+/// unix SECONDS, and until 2026-12-04 both surfaces compared the two
+/// directly: a millisecond threshold sat three orders of magnitude above
+/// every real timestamp, so `changed_since` was `false` for every node. The
+/// threshold is now normalised through
+/// [`crate::utils::date_parser::epoch_to_secs`] (milliseconds or seconds,
+/// decided by magnitude) and the payload states both units so a reader
+/// never has to guess which one a number is in.
+pub fn compute_since(
+    node_id: &str,
+    name: &str,
+    last_modified_secs: Option<i64>,
+    threshold: i64,
+) -> Value {
+    let threshold_secs = crate::utils::date_parser::epoch_to_secs(threshold);
+    let changed = last_modified_secs.map(|lm| lm >= threshold_secs).unwrap_or(false);
+    json!({
+        "node_id": node_id,
+        "name": name,
+        "last_modified_unix_seconds": last_modified_secs,
+        "last_modified_unix_ms": last_modified_secs.map(|lm| lm * 1000),
+        "threshold_input": threshold,
+        "threshold_unix_seconds": threshold_secs,
+        "threshold_unix_ms": threshold_secs * 1000,
+        "changed_since": changed,
+    })
 }
 
 /// Filter nodes to todos matching the given status (`all` /
@@ -295,7 +337,7 @@ pub struct ProjectSummary {
     pub root: ProjectSummaryRoot,
     pub stats: ProjectSummaryStats,
     /// 20-most-recent-first nodes whose `last_modified` is newer than
-    /// `now_ms - recent_days * 86_400_000`. Capped at 20 because the
+    /// `now_secs - recent_days * 86_400`. Capped at 20 because the
     /// MCP wire surface has carried that cap since the original
     /// handler and consumers depend on a bounded list.
     pub recently_modified: Vec<Value>,
@@ -332,7 +374,7 @@ pub struct ProjectSummaryStats {
 ///
 /// Returns `None` when `root_id` is not present in `nodes` — the
 /// caller surfaces this as a `not found` validation failure rather
-/// than an empty summary. `today` and `now_ms` are taken as
+/// than an empty summary. `today` and `now_secs` are taken as
 /// parameters (no system-clock reads) so the function is pure and
 /// tests can pass deterministic values.
 ///
@@ -345,7 +387,7 @@ pub fn compute_project_summary(
     nodes: &[WorkflowyNode],
     root_id: &str,
     today: chrono::NaiveDate,
-    now_ms: i64,
+    now_secs: i64,
     include_tags: bool,
     recent_days: i64,
 ) -> Option<ProjectSummary> {
@@ -353,7 +395,8 @@ pub fn compute_project_summary(
     let root = nodes.iter().find(|n| n.id == root_id)?;
     let root_path = build_node_path_with_map(&root.id, &map);
 
-    let recent_cutoff = now_ms - recent_days * 86_400_000;
+    // SECONDS, not millis: see `compute_recent_changes`.
+    let recent_cutoff = now_secs - recent_days * 86_400;
 
     let mut total = 0usize;
     let mut todo_total = 0usize;
@@ -489,12 +532,12 @@ pub struct DailyReviewSummary {
 ///   helper signature matches `compute_recent_changes`.
 /// - `*_limit`: per-bucket caps applied AFTER sorting.
 ///
-/// `today` and `now_ms` are taken as parameters so the function is
+/// `today` and `now_secs` (unix SECONDS) are taken as parameters so the function is
 /// pure and tests can supply deterministic values.
 pub fn compute_daily_review(
     nodes: &[WorkflowyNode],
     today: chrono::NaiveDate,
-    now_ms: i64,
+    now_secs: i64,
     upcoming_days: i64,
     recent_days: i64,
     overdue_limit: usize,
@@ -509,7 +552,7 @@ pub fn compute_daily_review(
     due_soon.truncate(due_soon_limit);
 
     let mut recent_changes =
-        compute_recent_changes(nodes, now_ms, recent_days * 24, recent_limit);
+        compute_recent_changes(nodes, now_secs, recent_days * 24, recent_limit);
     recent_changes.truncate(recent_limit);
 
     let top_pending = filter_todos(nodes, "pending", None, pending_limit);
@@ -522,7 +565,8 @@ pub fn compute_daily_review(
     let mut pending_todos = 0usize;
     let mut due_today = 0usize;
     let mut modified_today = 0usize;
-    let recent_cutoff = now_ms - recent_days * 86_400_000;
+    // SECONDS, not millis: see `compute_recent_changes`.
+    let recent_cutoff = now_secs - recent_days * 86_400;
 
     for node in nodes {
         total_nodes += 1;
@@ -579,7 +623,7 @@ mod tests {
         a.description = Some("from the store".into());
         let b = node("b", "Read leadership book #leadership");
         let mut c = node("c", "done task #shop");
-        c.completed_at = Some(1700000000000);
+        c.completed_at = Some(1_787_995_633);
         let d = node("d", "unrelated note");
         let nodes = vec![a, b, c.clone(), d];
 
@@ -633,7 +677,7 @@ mod tests {
     fn compute_overdue_excludes_completed_unless_include_completed() {
         let mut a = node("a", "completed and overdue");
         a.description = Some("due:2026-04-25".into());
-        a.completed_at = Some(1700000000000);
+        a.completed_at = Some(1_787_995_633);
 
         let today = NaiveDate::from_ymd_opt(2026, 5, 3).unwrap();
         assert!(compute_overdue(&std::slice::from_ref(&a), today, false).is_empty());
@@ -665,17 +709,67 @@ mod tests {
 
     #[test]
     fn compute_recent_changes_respects_window_and_limit() {
+        // SECONDS throughout, as the API sends them. These fixtures were
+        // milliseconds until 2026-12-04, which made the test agree with the
+        // helper and both disagree with the API.
         let mut now = node("now", "modified recently");
-        now.last_modified = Some(1700000000000);
+        now.last_modified = Some(1_787_990_000);
         let mut old = node("old", "modified long ago");
-        old.last_modified = Some(1600000000000);
+        old.last_modified = Some(1_700_000_000);
         let mut newer = node("newer", "modified more recently");
-        newer.last_modified = Some(1700001000000);
+        newer.last_modified = Some(1_787_995_633);
 
-        let now_ms = 1700002000000;
-        let hits = compute_recent_changes(&[now, old, newer], now_ms, 24, 10);
+        let now_secs = 1_788_000_000;
+        let hits = compute_recent_changes(&[now, old, newer], now_secs, 24, 10);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0]["id"].as_str(), Some("newer"), "newest first");
+        let capped = compute_recent_changes(&hits_fixture(), now_secs, 24, 1);
+        assert_eq!(capped.len(), 1, "limit caps the list");
+    }
+
+    fn hits_fixture() -> Vec<WorkflowyNode> {
+        let mut a = node("a", "a");
+        a.last_modified = Some(1_787_990_000);
+        let mut b = node("b", "b");
+        b.last_modified = Some(1_787_995_633);
+        vec![a, b]
+    }
+
+    /// Regression against the real defect rather than a synthetic one: the
+    /// timestamp below is a `modifiedAt` the production API returned
+    /// (2026-08-29T10:27Z), read one day later. Under the old millisecond
+    /// cutoff a seven-day window excluded it, silently, and a caller could
+    /// not tell that answer from a quiet week.
+    #[test]
+    fn recent_changes_reads_api_timestamps_as_seconds() {
+        let mut real = node("real", "a node modified yesterday");
+        real.last_modified = Some(1_787_995_633);
+        let now_secs = 1_788_077_226; // 2026-08-30T09:07Z
+        let hits = compute_recent_changes(std::slice::from_ref(&real), now_secs, 7 * 24, 50);
+        assert_eq!(hits.len(), 1, "a node modified yesterday is inside a seven-day window");
+
+        // The old bug, stated so it cannot return quietly: a millisecond
+        // floor sits three orders of magnitude above every real timestamp.
+        let ms_floor = now_secs * 1_000 - 7 * 24 * 3_600 * 1_000;
+        assert!(real.last_modified.unwrap() < ms_floor);
+    }
+
+    /// The `since` threshold is named in milliseconds and the API's
+    /// `modifiedAt` is in seconds; both forms of the same instant must give
+    /// the same answer, and a node modified after it must report changed.
+    #[test]
+    fn since_compares_in_seconds_whatever_unit_the_threshold_arrives_in() {
+        let lm = Some(1_787_995_633); // a real modifiedAt, seconds
+        let ms = compute_since("n", "x", lm, 1_787_900_000_000);
+        let secs = compute_since("n", "x", lm, 1_787_900_000);
+        assert_eq!(ms["changed_since"], json!(true), "ms threshold before the edit");
+        assert_eq!(secs["changed_since"], json!(true), "seconds threshold before the edit");
+        assert_eq!(ms["threshold_unix_seconds"], secs["threshold_unix_seconds"]);
+        let later = compute_since("n", "x", lm, 1_788_000_000_000);
+        assert_eq!(later["changed_since"], json!(false), "threshold after the edit");
+        assert_eq!(later["last_modified_unix_ms"], json!(1_787_995_633_000i64));
+        let unknown = compute_since("n", "x", None, 1_787_900_000);
+        assert_eq!(unknown["changed_since"], json!(false));
     }
 
     #[test]
@@ -684,7 +778,7 @@ mod tests {
         t1.layout_mode = Some("todo".into());
         let mut t2 = node("t2", "[x] write more tests");
         t2.layout_mode = Some("todo".into());
-        t2.completed_at = Some(1700000000000);
+        t2.completed_at = Some(1_787_995_633);
         let regular = node("r1", "not a todo");
 
         let pending = filter_todos(&[t1.clone(), t2.clone(), regular.clone()], "pending", None, 10);
@@ -731,12 +825,12 @@ mod tests {
         t1.layout_mode = Some("todo".into());
         let mut t2 = node("t2", "[x] done #a #b");
         t2.layout_mode = Some("todo".into());
-        t2.completed_at = Some(1700000000000);
+        t2.completed_at = Some(1_787_995_633);
         let mut overdue_node = node("o1", "[ ] overdue");
         overdue_node.layout_mode = Some("todo".into());
         overdue_node.description = Some("due:2026-04-25".into());
         let mut recent_node = node("r1", "modified recently");
-        recent_node.last_modified = Some(1_700_000_500_000);
+        recent_node.last_modified = Some(1_787_995_633); // seconds, as the API sends
 
         let root = node("root", "Root");
         let nodes = vec![
@@ -747,9 +841,9 @@ mod tests {
             recent_node,
         ];
         let today = NaiveDate::from_ymd_opt(2026, 5, 16).unwrap();
-        let now_ms = 1_700_001_000_000i64;
+        let now_secs = 1_788_000_000i64;
 
-        let summary = compute_project_summary(&nodes, "root", today, now_ms, true, 7)
+        let summary = compute_project_summary(&nodes, "root", today, now_secs, true, 7)
             .expect("root present");
 
         assert_eq!(summary.stats.total_nodes, 5);
@@ -807,14 +901,14 @@ mod tests {
         let mut pending_n = node("p1", "[ ] just a pending todo");
         pending_n.layout_mode = Some("todo".into());
         let mut recent_n = node("r1", "modified recently");
-        recent_n.last_modified = Some(1_700_000_500_000);
+        recent_n.last_modified = Some(1_787_995_633); // seconds, as the API sends
 
         let today = NaiveDate::from_ymd_opt(2026, 5, 16).unwrap();
-        let now_ms = 1_700_001_000_000i64;
+        let now_secs = 1_788_000_000i64;
         let review = compute_daily_review(
             &[overdue_n, soon_n, pending_n, recent_n],
             today,
-            now_ms,
+            now_secs,
             7,    // upcoming_days
             1,    // recent_days
             10,   // overdue_limit

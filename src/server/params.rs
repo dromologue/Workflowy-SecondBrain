@@ -619,7 +619,7 @@ pub struct ReorderNodesParams {
 pub struct SinceParams {
     #[schemars(description = "Node ID (full UUID or 12-char short hash)")]
     pub node_id: NodeId,
-    #[schemars(description = "Threshold timestamp in unix milliseconds. Returns whether node.last_modified >= this value.")]
+    #[schemars(description = "Threshold timestamp: unix milliseconds or unix seconds (values at or above 1e11 are read as milliseconds). Returns whether the node's modifiedAt (unix seconds) is at or after it.")]
     #[serde(deserialize_with = "de_string_or_int")]
     pub timestamp_unix_ms: i64,
 }

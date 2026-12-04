@@ -52,6 +52,24 @@ pub fn parse_due_date_from_node(node: &WorkflowyNode) -> Option<NaiveDate> {
     None
 }
 
+/// Normalise an integer epoch to **seconds**, the unit the Workflowy API
+/// uses for `createdAt` / `modifiedAt` / `completedAt`. A value at or above
+/// `1e11` is read as milliseconds and divided down; anything smaller is
+/// already seconds. Every realistic epoch in seconds is below the boundary
+/// and every realistic one in milliseconds far above it, so magnitude alone
+/// disambiguates. Shared by `changed-since` and the `since` tool, whose
+/// public threshold is named in milliseconds but was compared against
+/// second-scale timestamps until 2026-12-04, so it answered `false` for
+/// every real node.
+pub fn epoch_to_secs(n: i64) -> i64 {
+    const MS_THRESHOLD: i64 = 100_000_000_000; // 1e11: at or above → milliseconds
+    if n.abs() >= MS_THRESHOLD {
+        n / 1000
+    } else {
+        n
+    }
+}
+
 /// Normalise a `--since` string into **epoch seconds**, the unit the name
 /// index stores `last_modified` in (a verbatim passthrough of the API's
 /// `modifiedAt`). Accepts:
@@ -66,9 +84,8 @@ pub fn parse_due_date_from_node(node: &WorkflowyNode) -> Option<NaiveDate> {
 /// scale stored timestamps, so a date-based `changed-since` silently matched
 /// nothing; this helper is the single normalisation point that fixes it.
 pub fn epoch_input_to_secs(input: &str) -> Result<i64, String> {
-    const MS_THRESHOLD: i64 = 100_000_000_000; // 1e11: above → milliseconds
     if let Ok(n) = input.parse::<i64>() {
-        return Ok(if n.abs() >= MS_THRESHOLD { n / 1000 } else { n });
+        return Ok(epoch_to_secs(n));
     }
     let date = NaiveDate::parse_from_str(input, "%Y-%m-%d")
         .map_err(|_| format!("--since must be epoch seconds/millis or YYYY-MM-DD, got {input:?}"))?;

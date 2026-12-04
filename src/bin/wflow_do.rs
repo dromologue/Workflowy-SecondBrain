@@ -232,11 +232,13 @@ enum Cmd {
         #[arg(long = "segment", value_name = "NAME", num_args = 1..)]
         segments: Vec<String>,
     },
-    /// Check whether a node has been modified since a unix-ms threshold.
-    /// Mirrors MCP `since`.
+    /// Check whether a node has been modified since a threshold. Mirrors
+    /// MCP `since`.
     Since {
         node_id: String,
-        /// Unix milliseconds threshold.
+        /// Threshold: unix milliseconds or unix seconds (values at or above
+        /// 1e11 are read as milliseconds). Compared in seconds, the unit the
+        /// API reports modifiedAt in.
         threshold_unix_ms: i64,
     },
     /// List todo items under a parent. Mirrors MCP `list_todos`.
@@ -1524,14 +1526,12 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
         }
         Cmd::Since { node_id, threshold_unix_ms } => {
             let n = client.get_node_with_propagation_retry(node_id).await?;
-            let last_modified = n.last_modified.unwrap_or(0);
-            let payload = json!({
-                "node_id": node_id,
-                "name": n.name,
-                "last_modified_unix_ms": last_modified,
-                "threshold_unix_ms": threshold_unix_ms,
-                "changed_since": last_modified >= *threshold_unix_ms,
-            });
+            let payload = workflowy_mcp_server::utils::aggregation::compute_since(
+                node_id,
+                &n.name,
+                n.last_modified,
+                *threshold_unix_ms,
+            );
             println!("{}", serde_json::to_string_pretty(&payload)?);
         }
         Cmd::Todos { parent, status, query, depth, limit } => {
@@ -1604,7 +1604,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             // and the MCP `daily_review` tool cannot drift —
             // see `src/utils/aggregation.rs::compute_daily_review`.
             let today = chrono::Utc::now().date_naive();
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            // SECONDS: the API timestamps nodes in unix seconds; a millisecond
+            // `now` silently emptied every "recent" list until 2026-12-04.
+            let now_secs = chrono::Utc::now().timestamp();
             let controls = FetchControls::with_timeout(std::time::Duration::from_millis(
                 defaults::SUBTREE_FETCH_TIMEOUT_MS,
             ));
@@ -1614,7 +1616,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             let review = workflowy_mcp_server::utils::aggregation::compute_daily_review(
                 &fetch.nodes,
                 today,
-                now_ms,
+                now_secs,
                 7,  // upcoming_days — historical CLI default
                 1,  // recent_days — historical CLI default (24-hour window)
                 10, // overdue_limit
@@ -1635,7 +1637,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Cmd::RecentChanges { root, hours, depth, limit } => {
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            // SECONDS: the API timestamps nodes in unix seconds; a millisecond
+            // `now` silently emptied every "recent" list until 2026-12-04.
+            let now_secs = chrono::Utc::now().timestamp();
             let controls = FetchControls::with_timeout(std::time::Duration::from_millis(
                 defaults::SUBTREE_FETCH_TIMEOUT_MS,
             ));
@@ -1643,7 +1647,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 .get_subtree_with_controls(root.as_deref(), *depth, defaults::MAX_SUBTREE_NODES, controls)
                 .await?;
             let hits = workflowy_mcp_server::utils::aggregation::compute_recent_changes(
-                &fetch.nodes, now_ms, *hours, *limit,
+                &fetch.nodes, now_secs, *hours, *limit,
             );
             println!(
                 "{}",
@@ -1666,9 +1670,11 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 .get_subtree_with_controls(Some(node_id), 10, defaults::MAX_SUBTREE_NODES, controls)
                 .await?;
             let today = chrono::Utc::now().date_naive();
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            // SECONDS: the API timestamps nodes in unix seconds; a millisecond
+            // `now` silently emptied every "recent" list until 2026-12-04.
+            let now_secs = chrono::Utc::now().timestamp();
             let summary = workflowy_mcp_server::utils::aggregation::compute_project_summary(
-                &fetch.nodes, node_id, today, now_ms, true, 7,
+                &fetch.nodes, node_id, today, now_secs, true, 7,
             )
             .ok_or_else(|| {
                 format!(

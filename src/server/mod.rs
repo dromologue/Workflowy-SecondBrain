@@ -3041,11 +3041,13 @@ impl WorkflowyMcpServer {
                 // to a bucket's shape lands across both surfaces
                 // automatically.
                 let today = Utc::now().date_naive();
-                let now_ms = Utc::now().timestamp_millis();
+                // SECONDS: the API timestamps nodes in unix seconds; a millisecond
+                // `now` silently emptied every "recent" list until 2026-12-04.
+                let now_secs = Utc::now().timestamp();
                 let review = crate::utils::aggregation::compute_daily_review(
                     &all_nodes,
                     today,
-                    now_ms,
+                    now_secs,
                     params.upcoming_days.unwrap_or(7) as i64,
                     params.recent_days.unwrap_or(1) as i64,
                     params.overdue_limit.unwrap_or(10),
@@ -3087,11 +3089,13 @@ impl WorkflowyMcpServer {
                 // CLI's `wflow-do recent-changes` and this handler
                 // cannot drift — see
                 // `src/utils/aggregation.rs::compute_recent_changes`.
-                let now_ms = Utc::now().timestamp_millis();
+                // SECONDS: the API timestamps nodes in unix seconds; a millisecond
+                // `now` silently emptied every "recent" list until 2026-12-04.
+                let now_secs = Utc::now().timestamp();
                 let today = Utc::now().date_naive();
                 let since = today - chrono::Duration::days(days);
                 let mut items = crate::utils::aggregation::compute_recent_changes(
-                    &all_nodes, now_ms, days * 24, limit,
+                    &all_nodes, now_secs, days * 24, limit,
                 );
                 if !include_completed {
                     items.retain(|entry| !entry["completed"].as_bool().unwrap_or(false));
@@ -3233,9 +3237,11 @@ impl WorkflowyMcpServer {
                 // cannot drift in semantics — see
                 // `src/utils/aggregation.rs::compute_project_summary`.
                 let today = Utc::now().date_naive();
-                let now_ms = Utc::now().timestamp_millis();
+                // SECONDS: the API timestamps nodes in unix seconds; a millisecond
+                // `now` silently emptied every "recent" list until 2026-12-04.
+                let now_secs = Utc::now().timestamp();
                 let Some(summary) = crate::utils::aggregation::compute_project_summary(
-                    &all_nodes, &resolved, today, now_ms, include_tags, recent_days,
+                    &all_nodes, &resolved, today, now_secs, include_tags, recent_days,
                 ) else {
                     return Err(tool_invalid_params(
                         "get_project_summary",
@@ -4685,7 +4691,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Cheap incremental sync helper: returns whether the given node has been modified at or after the threshold timestamp (unix milliseconds). One API call. Useful for polling a small set of known-interesting nodes without re-walking the tree.")]
+    #[tool(description = "Cheap incremental sync helper: returns whether the given node has been modified at or after the threshold timestamp. The threshold may be unix milliseconds or unix seconds (values at or above 1e11 are read as milliseconds); it is compared against the node's modifiedAt, which the API reports in SECONDS, and the response states both units. One API call. Useful for polling a small set of known-interesting nodes without re-walking the tree.")]
     async fn since(
         &self,
         Parameters(params): Parameters<SinceParams>,
@@ -4695,15 +4701,13 @@ impl WorkflowyMcpServer {
         let node = self.client.get_node(&resolved).await.map_err(|e| {
             tool_error("since", Some(&resolved), e)
         })?;
-        let last_modified = node.last_modified.unwrap_or(0);
-        let changed = last_modified >= params.timestamp_unix_ms;
-        let payload = json!({
-            "node_id": resolved,
-            "name": render_display(&node.name),
-            "last_modified_unix_ms": last_modified,
-            "threshold_unix_ms": params.timestamp_unix_ms,
-            "changed_since": changed,
-        });
+        // Shared with `wflow-do since` so the unit normalisation lives once.
+        let payload = crate::utils::aggregation::compute_since(
+            &resolved,
+            &render_display(&node.name),
+            node.last_modified,
+            params.timestamp_unix_ms,
+        );
         Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]))
         })
     }
