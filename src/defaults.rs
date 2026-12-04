@@ -70,8 +70,8 @@ pub const MAX_CONTENT_LENGTH: usize = 500_000;
 /// "split into ≤80-line batches" error.
 pub const MAX_INSERT_CONTENT_LINES: usize = 80;
 /// Maximum number of node IDs accepted in a single `reorder_nodes`
-/// call. Each id costs one `move_node` POST (the priority-rebalance
-/// trick is documented in `crate::workflows::reorder_nodes_via_priority`).
+/// call. Each id costs one `move_node` POST (the reverse-order move to
+/// `top` is documented in `crate::workflows::reorder_nodes_via_position`).
 /// 200 keeps the call comfortably inside the bulk-tool budget on a
 /// healthy upstream (each move ~150–300 ms) while bounding the worst
 /// case. Above the cap callers chunk the desired order — the trailing

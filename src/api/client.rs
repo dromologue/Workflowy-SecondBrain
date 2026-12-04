@@ -4,7 +4,7 @@
 use crate::config::{RetryConfig, RateLimitConfig};
 use crate::defaults;
 use crate::error::{Result, WorkflowyError};
-use crate::types::{CompletionOutcome, CreatedNode, WorkflowyNode};
+use crate::types::{CompletionOutcome, CreatedNode, Position, WorkflowyNode};
 use crate::utils::{CancelGuard, RateLimiter};
 use futures::stream::StreamExt;
 use reqwest::Client;
@@ -294,12 +294,25 @@ impl FetchControls {
 }
 
 /// One create operation for [`WorkflowyClient::batch_create_nodes`].
-#[derive(Debug, Clone)]
+/// `position` and `layout_mode` are the API's native create fields; `None`
+/// leaves each off the wire (a create with no position lands at the head).
+#[derive(Debug, Clone, Default)]
 pub struct BatchCreateOp {
     pub name: String,
     pub description: Option<String>,
     pub parent_id: Option<String>,
-    pub priority: Option<i32>,
+    pub position: Option<Position>,
+    pub layout_mode: Option<String>,
+}
+
+/// Optional create-time fields for [`WorkflowyClient::create_node_with`].
+/// Both are passed through verbatim; the server boundary and the CLI
+/// validate them first. There is deliberately no `priority` here: the API
+/// discards it (measured 2026-12-04), and `position` is the field it honours.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateNodeOpts {
+    pub position: Option<Position>,
+    pub layout_mode: Option<String>,
 }
 
 /// Snapshot of upstream rate-limit headers as of the last response. `i64`
@@ -927,8 +940,8 @@ impl WorkflowyClient {
     /// returns children in an internal/creation order, *not* the outline's
     /// display order. Empirically (a live top-level read) the item Workflowy
     /// renders at the top carries the *lowest* `priority` value — ascending
-    /// priority = top-of-list, consistent with `reorder_nodes`' proven
-    /// `priority=0`→head semantics. Sorting every children listing through this
+    /// priority = top-of-list, consistent with a `position: "top"` move
+    /// landing at the head. Sorting every children listing through this
     /// one helper makes `list_children` and `get_subtree` agree (they both
     /// funnel through `get_children_cancellable`) AND makes both reflect the UI,
     /// so verify-after-write is reliable. Priority-less nodes (`None`) sort to
@@ -1460,12 +1473,18 @@ impl WorkflowyClient {
         // futures may complete out of order under buffer_unordered.
         let stream = futures::stream::iter(operations.into_iter().enumerate().map(
             |(idx, op)| async move {
+                let opts = CreateNodeOpts {
+                    position: op.position,
+                    layout_mode: op.layout_mode.clone(),
+                };
                 let res = self
-                    .create_node(
+                    .create_node_with(
                         &op.name,
                         op.description.as_deref(),
                         op.parent_id.as_deref(),
-                        op.priority,
+                        &opts,
+                        None,
+                        None,
                     )
                     .await;
                 (idx, res)
@@ -1492,24 +1511,30 @@ impl WorkflowyClient {
         name: &str,
         description: Option<&str>,
         parent_id: Option<&str>,
-        priority: Option<i32>,
+        position: Option<Position>,
     ) -> Result<CreatedNode> {
-        self.create_node_cancellable(name, description, parent_id, priority, None, None, None)
+        let opts = CreateNodeOpts { position, layout_mode: None };
+        self.create_node_with(name, description, parent_id, &opts, None, None)
             .await
     }
 
-    /// Cancellable variant of [`Self::create_node`] that accepts an
-    /// explicit cancel guard and deadline. Callers that drive bulk
-    /// inserts (`insert_content`) pass a per-operation deadline so an
-    /// individual create can't burn the whole budget.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_node_cancellable(
+    /// The full create surface: everything [`Self::create_node`] takes plus
+    /// the native `layoutMode`, and an explicit cancel guard and deadline.
+    /// Callers that drive bulk inserts (`insert_content`) pass a
+    /// per-operation deadline so an individual create can't burn the whole
+    /// budget.
+    ///
+    /// `parent_id` may be a UUID, a short hash or a Workflowy target key
+    /// (`inbox`, `today`, `2026-12-04`, a custom shortcut); the API resolves
+    /// a target itself. `opts.position` is sent as the `position` field,
+    /// which the API honours (`top`, `bottom`, or a 0-based index); no
+    /// `priority` is ever sent, because the API discards it.
+    pub async fn create_node_with(
         &self,
         name: &str,
         description: Option<&str>,
         parent_id: Option<&str>,
-        priority: Option<i32>,
-        layout: Option<&str>,
+        opts: &CreateNodeOpts,
         cancel: Option<&CancelGuard>,
         deadline: Option<Instant>,
     ) -> Result<CreatedNode> {
@@ -1523,10 +1548,10 @@ impl WorkflowyClient {
         if let Some(pid) = parent_id {
             body["parent_id"] = json!(pid);
         }
-        if let Some(pri) = priority {
-            body["priority"] = json!(pri);
+        if let Some(pos) = opts.position {
+            body["position"] = pos.to_wire();
         }
-        if let Some(lm) = layout {
+        if let Some(lm) = opts.layout_mode.as_deref() {
             // Wire field is `layoutMode` (2025.19 API). Sets the node type
             // (todo/h1/code-block/…) directly instead of via a markdown prefix.
             body["layoutMode"] = json!(lm);
@@ -1807,16 +1832,22 @@ impl WorkflowyClient {
     ///   separate one — it doesn't consume a 404-retry slot.
     /// - 5xx and other transient errors: handled by the request layer's
     ///   own backoff, which is separate from this propagation logic.
+    ///
+    /// `position` is the API's `position` field (`top`, `bottom`, or the
+    /// 0-based index the node occupies after the move), honoured within the
+    /// same parent as well as across parents (measured 2026-12-04: a
+    /// same-parent move of D to position 1 turned A, B, C, D into
+    /// A, D, B, C). `new_parent_id` may be a target key the API resolves.
     pub async fn move_node(
         &self,
         node_id: &str,
         new_parent_id: &str,
-        priority: Option<i32>,
+        position: Option<Position>,
     ) -> Result<()> {
         const MAX_PROP_RETRIES: u32 = 3;
         let mut body = json!({ "parent_id": new_parent_id });
-        if let Some(pri) = priority {
-            body["priority"] = json!(pri);
+        if let Some(pos) = position {
+            body["position"] = pos.to_wire();
         }
         let endpoint = format!("/nodes/{}/move", node_id);
 
@@ -3251,6 +3282,93 @@ mod tests {
             .expect("client must build against mock")
         }
 
+        /// Measured on production 2026-12-04: `position` is honoured on
+        /// create and on move (within the same parent too), and `priority`
+        /// is discarded. Pin that the placement reaches the wire as
+        /// `position`, in both shapes (an edge string, an index number), and
+        /// that no request ever carries `priority`.
+        #[tokio::test]
+        async fn create_and_move_send_position_and_never_priority() {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/nodes"))
+                .and(body_partial_json(json!({ "name": "at-two", "position": 2 })))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"item_id": "00000000-0000-0000-0000-000000000002"})),
+                )
+                .expect(1)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/nodes"))
+                .and(body_partial_json(json!({ "name": "batched", "position": "bottom" })))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"item_id": "00000000-0000-0000-0000-000000000003"})),
+                )
+                .expect(1)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/nodes/[^/]+/move$"))
+                .and(body_partial_json(json!({ "parent_id": "p", "position": "top" })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&mock)
+                .await;
+
+            let client = mock_client(&mock).await;
+            client
+                .create_node("at-two", None, Some("p"), Some(Position::Index(2)))
+                .await
+                .expect("create with an index position reaches the mock");
+            let batch = client
+                .batch_create_nodes(vec![BatchCreateOp {
+                    name: "batched".to_string(),
+                    parent_id: Some("p".to_string()),
+                    position: Some(Position::Bottom),
+                    ..Default::default()
+                }])
+                .await;
+            assert!(batch[0].is_ok(), "batch create reaches the mock: {:?}", batch[0]);
+            client
+                .move_node("n", "p", Some(Position::Top))
+                .await
+                .expect("move with an edge position reaches the mock");
+
+            for req in mock.received_requests().await.unwrap_or_default() {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
+                assert!(body.get("priority").is_none(), "priority on the wire: {body}");
+            }
+        }
+
+        /// The source-level half of the rule above: no production code in
+        /// the client (which builds every request body) or in the shared
+        /// workflows names a `priority` key. A future write path that
+        /// reintroduces it fails the build rather than silently sending a
+        /// field the API throws away.
+        #[test]
+        fn no_request_body_names_priority() {
+            for (file, src) in [
+                ("src/api/client.rs", include_str!("client.rs")),
+                ("src/workflows.rs", include_str!("../workflows.rs")),
+            ] {
+                let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+                for (i, line) in production.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    assert!(
+                        !code.contains("\"priority\""),
+                        "{}:{} names a `priority` key in production code: {}",
+                        file,
+                        i + 1,
+                        line.trim()
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         async fn create_node_sends_description_as_note() {
             let mock = MockServer::start().await;
@@ -3293,8 +3411,12 @@ mod tests {
                 .await;
 
             let client = mock_client(&mock).await;
+            let opts = CreateNodeOpts {
+                position: None,
+                layout_mode: Some("todo".to_string()),
+            };
             client
-                .create_node_cancellable("task", None, None, None, Some("todo"), None, None)
+                .create_node_with("task", None, None, &opts, None, None)
                 .await
                 .expect("create-with-layout must reach the mock with layoutMode on the wire");
         }

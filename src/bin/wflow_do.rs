@@ -19,6 +19,7 @@ use workflowy_mcp_server::{
 };
 
 use workflowy_mcp_server::defaults::default_review_root;
+use workflowy_mcp_server::types::Position;
 
 #[derive(Parser)]
 #[command(name = "wflow-do", about = "Workflowy CLI — bypasses the MCP transport for direct API access")]
@@ -55,6 +56,12 @@ enum Cmd {
         description: Option<String>,
         #[arg(long)]
         parent: Option<String>,
+        /// Placement among siblings: top | bottom | a 0-based index. Omit for
+        /// the API default (the top).
+        #[arg(long, value_parser = parse_position_arg)]
+        position: Option<Position>,
+        /// DEPRECATED alias for an integer --position (the API discards
+        /// `priority`); refused alongside --position.
         #[arg(long)]
         priority: Option<i32>,
         /// Node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block.
@@ -66,6 +73,11 @@ enum Cmd {
         node_id: String,
         #[arg(long = "to")]
         to: String,
+        /// Placement under the new parent: top | bottom | the 0-based index
+        /// the node should occupy. Honoured within the same parent too.
+        #[arg(long, value_parser = parse_position_arg)]
+        position: Option<Position>,
+        /// DEPRECATED alias for an integer --position; refused alongside it.
         #[arg(long)]
         priority: Option<i32>,
     },
@@ -74,7 +86,7 @@ enum Cmd {
     /// position 0, the last --node ends up after every other id in the
     /// list. Side effect: ids not currently under `--parent` are
     /// reparented as part of the reorder. Mirrors MCP `reorder_nodes`
-    /// — same `crate::workflows::reorder_nodes_via_priority` workflow.
+    /// — same `crate::workflows::reorder_nodes_via_position` workflow.
     Reorder {
         /// Parent under which to order the listed nodes.
         #[arg(long = "parent")]
@@ -313,6 +325,10 @@ enum Cmd {
         /// Inline content; if omitted, reads from stdin.
         #[arg(long)]
         content: Option<String>,
+        /// Where the top-level lines go: bottom (default) | top | a 0-based
+        /// index. Content always lands in input order.
+        #[arg(long, value_parser = parse_position_arg, default_value = "bottom")]
+        position: Position,
     },
     /// Search for a target node by name and insert content under it.
     /// Mirrors MCP `smart_insert`.
@@ -322,6 +338,10 @@ enum Cmd {
         content: Option<String>,
         #[arg(long, default_value_t = 3)]
         depth: usize,
+        /// Where the inserted lines go under the target: bottom (default) |
+        /// top | a 0-based index. Content always lands in input order.
+        #[arg(long, value_parser = parse_position_arg, default_value = "bottom")]
+        position: Position,
     },
     /// Deep-copy a node and its subtree to a new parent. Mirrors MCP
     /// `duplicate_node`.
@@ -375,7 +395,8 @@ enum Cmd {
         nodes: Vec<String>,
     },
     /// Pipelined batch creator. Reads JSON array from `--input` (path) or
-    /// stdin: `[{"name":"...","description":"...","parent_id":"...","priority":N}]`.
+    /// stdin: `[{"name":"...","description":"...","parent_id":"...","position":"top"|"bottom"|N}]`.
+    /// `priority` is accepted as a deprecated alias for an integer `position`.
     /// Mirrors MCP `batch_create_nodes`.
     BatchCreate {
         #[arg(long)]
@@ -465,7 +486,10 @@ enum Cmd {
         /// UUID, short hash, or omitted for workspace root.
         #[arg(long = "to")]
         target_parent_id: Option<String>,
-        /// Position among siblings of the new mirror (lower = earlier).
+        /// Placement among the new siblings: top | bottom | a 0-based index.
+        #[arg(long, value_parser = parse_position_arg)]
+        position: Option<Position>,
+        /// DEPRECATED alias for an integer --position; refused alongside it.
         #[arg(long)]
         priority: Option<i32>,
         /// Optional pillar token to write to the canonical's
@@ -700,16 +724,18 @@ fn cmd_name(cmd: &Cmd) -> &'static str {
 /// for read-only verbs (which are unaffected by `--dry-run`).
 fn dry_run_line(cmd: &Cmd) -> Option<String> {
     match cmd {
-        Cmd::Create { name, description, parent, priority, .. } => Some(format!(
-            "DRY-RUN create name={:?} parent={:?} priority={:?} description_len={}",
+        Cmd::Create { name, description, parent, position, priority, .. } => Some(format!(
+            "DRY-RUN create name={:?} parent={:?} position={} description_len={}",
             name,
             parent,
-            priority,
+            dry_run_position(*position, *priority),
             description.as_deref().map(|d| d.len()).unwrap_or(0),
         )),
-        Cmd::Move { node_id, to, priority } => Some(format!(
-            "DRY-RUN move node_id={} to={} priority={:?}",
-            node_id, to, priority
+        Cmd::Move { node_id, to, position, priority } => Some(format!(
+            "DRY-RUN move node_id={} to={} position={}",
+            node_id,
+            to,
+            dry_run_position(*position, *priority)
         )),
         Cmd::Reorder { parent_id, nodes } => Some(format!(
             "DRY-RUN reorder parent_id={} count={}",
@@ -735,9 +761,10 @@ fn dry_run_line(cmd: &Cmd) -> Option<String> {
             node_id,
             !*uncomplete,
         )),
-        Cmd::Insert { parent_id, content } => Some(format!(
-            "DRY-RUN insert parent_id={} content_lines={}",
+        Cmd::Insert { parent_id, content, position } => Some(format!(
+            "DRY-RUN insert parent_id={} position={} content_lines={}",
             parent_id.as_deref().unwrap_or("<workspace root>"),
+            position,
             content.as_deref().map(|c| c.lines().count()).unwrap_or(0),
         )),
         Cmd::SmartInsert { search_query, content, .. } => Some(format!(
@@ -847,7 +874,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             let children = client.get_children_with_propagation_retry(node_id).await?;
             println!("{}", serde_json::to_string_pretty(&children)?);
         }
-        Cmd::Create { name, description, parent, priority, layout } => {
+        Cmd::Create { name, description, parent, position, priority, layout } => {
+            let position = Position::resolve(*position, *priority)
+                .map_err(|e| format!("create: {}", e))?;
             if let Some(lm) = layout.as_deref() {
                 if !workflowy_mcp_server::defaults::is_valid_layout_mode(lm) {
                     return Err(format!(
@@ -858,16 +887,12 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                     .into());
                 }
             }
+            let opts = workflowy_mcp_server::api::CreateNodeOpts {
+                position,
+                layout_mode: layout.clone(),
+            };
             let created = client
-                .create_node_cancellable(
-                    name,
-                    description.as_deref(),
-                    parent.as_deref(),
-                    *priority,
-                    layout.as_deref(),
-                    None,
-                    None,
-                )
+                .create_node_with(name, description.as_deref(), parent.as_deref(), &opts, None, None)
                 .await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
@@ -881,12 +906,14 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 println!("{}", created.id);
             }
         }
-        Cmd::Move { node_id, to, priority } => {
+        Cmd::Move { node_id, to, position, priority } => {
+            let position = Position::resolve(*position, *priority)
+                .map_err(|e| format!("move: {}", e))?;
             // `client.move_node` itself embeds the propagation-retry loop
             // since the 2026-05-04 unification — see the docstring at the
             // method definition. Both this CLI surface and the MCP
             // `move_node` tool handler call this single entry point.
-            client.move_node(node_id, to, *priority).await?;
+            client.move_node(node_id, to, position).await?;
             if cli.json {
                 println!("{}", json!({ "ok": true, "node_id": node_id, "new_parent": to }));
             } else {
@@ -901,7 +928,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             // tool_handler! cancel + bulk-budget deadline.
             let ctx = workflowy_mcp_server::workflows::WorkflowContext::default();
             let (outcome, _footprint) =
-                workflowy_mcp_server::workflows::reorder_nodes_via_priority(
+                workflowy_mcp_server::workflows::reorder_nodes_via_position(
                     &client, parent_id, nodes, &ctx,
                 )
                 .await?;
@@ -1693,7 +1720,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             }
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
-        Cmd::Insert { parent_id, content } => {
+        Cmd::Insert { parent_id, content, position } => {
             let body = match content {
                 Some(s) => s.clone(),
                 None => {
@@ -1721,6 +1748,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                     &client,
                     parent_id.as_deref(),
                     parsed,
+                    *position,
                     &ctx,
                 )
                 .await?;
@@ -1746,7 +1774,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 std::process::exit(1);
             }
         }
-        Cmd::SmartInsert { search_query, content, depth } => {
+        Cmd::SmartInsert { search_query, content, depth, position } => {
             // Find a single matching parent by name, then insert under it.
             let needle = search_query.to_lowercase();
             let controls = FetchControls::with_timeout(std::time::Duration::from_millis(
@@ -1788,6 +1816,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                     &client,
                     &parent.id,
                     &body,
+                    *position,
                     &ctx,
                 )
                 .await?;
@@ -1977,8 +2006,15 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                     .to_string();
                 let description = raw["description"].as_str().map(String::from);
                 let parent_id = raw["parent_id"].as_str().map(String::from);
-                let priority = raw["priority"].as_i64().map(|p| p as i32);
-                ops.push(BatchCreateOp { name, description, parent_id, priority });
+                let position = json_op_position(&raw)
+                    .map_err(|e| format!("batch-create: {}", e))?;
+                ops.push(BatchCreateOp {
+                    name,
+                    description,
+                    parent_id,
+                    position,
+                    layout_mode: None,
+                });
             }
             let results = client.batch_create_nodes(ops).await;
             let mut succeeded = 0usize;
@@ -2126,7 +2162,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                     new_parent_id: raw["new_parent_id"].as_str().map(str::to_string),
                     name: raw["name"].as_str().map(str::to_string),
                     description: raw["description"].as_str().map(str::to_string),
-                    priority: raw["priority"].as_i64().map(|p| p as i32),
+                    position: json_op_position(raw).map_err(|e| format!("transaction: {}", e))?,
                     expect_name: raw["expect_name"].as_str().map(str::to_string),
                 });
             }
@@ -2331,7 +2367,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 );
             }
         }
-        Cmd::CreateMirror { canonical_node_id, target_parent_id, priority, pillar, dry_run } => {
+        Cmd::CreateMirror { canonical_node_id, target_parent_id, position, priority, pillar, dry_run } => {
+            let position = Position::resolve(*position, *priority)
+                .map_err(|e| format!("create-mirror: {}", e))?;
             // The orchestration lives in `crate::workflows` so this
             // CLI and the MCP `create_mirror` tool share a single
             // source of truth. The CLI just translates the typed
@@ -2384,7 +2422,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 &client,
                 canonical_node_id,
                 target_parent_id.as_deref(),
-                *priority,
+                position,
                 pillar.as_deref(),
                 &ctx,
             )
@@ -2538,6 +2576,39 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
         }
     }
     Ok(())
+}
+
+/// clap value parser for `--position`: `top`, `bottom` or a non-negative
+/// integer, refused at argument parsing so a bad placement never reaches a
+/// write. Shares `Position::parse` with the MCP boundary.
+fn parse_position_arg(raw: &str) -> Result<Position, String> {
+    Position::parse(raw)
+}
+
+/// Placement of one op in a `batch-create` / `transaction` JSON payload:
+/// the same `position` field, and the same deprecated `priority` alias, the
+/// MCP op structs take, folded through the same `Position::resolve`.
+fn json_op_position(raw: &serde_json::Value) -> Result<Option<Position>, String> {
+    let position = Position::from_json(&raw["position"])?;
+    let priority = match &raw["priority"] {
+        serde_json::Value::Null => None,
+        v => Some(
+            v.as_i64()
+                .and_then(|p| i32::try_from(p).ok())
+                .ok_or_else(|| format!("priority {} is not an integer", v))?,
+        ),
+    };
+    Position::resolve(position, priority)
+}
+
+/// The placement a dry run reports: the folded value, or the refusal the
+/// real run would print.
+fn dry_run_position(position: Option<Position>, priority: Option<i32>) -> String {
+    match Position::resolve(position, priority) {
+        Ok(Some(p)) => p.to_string(),
+        Ok(None) => "default".to_string(),
+        Err(e) => format!("<refused: {}>", e),
+    }
 }
 
 /// Build a NameIndex pointed at the persistent file, hydrate it from

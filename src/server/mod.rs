@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 use crate::api::{BatchCreateOp, FetchControls, SubtreeFetch, TruncationReason, WorkflowyClient};
 use crate::defaults;
 use crate::error::WorkflowyError;
-use crate::types::WorkflowyNode;
+use crate::types::{Position, WorkflowyNode};
 use crate::utils::cache::NodeCache;
 use crate::utils::cancel::CancelRegistry;
 use crate::utils::date_parser::parse_due_date_from_node;
@@ -292,6 +292,22 @@ fn workflow_error_to_mcp(
         }
         other => tool_error(operation, node_id, other),
     }
+}
+
+/// Fold a tool's `position` and its deprecated `priority` alias into the
+/// one placement the client sends, refusing a conflict or a negative
+/// priority through `tool_invalid_params`. Every handler that takes a
+/// placement calls this FIRST, before resolving ids or touching the cache,
+/// so a bad placement leaves no side effect. `priority` never reaches the
+/// wire: the API discards it (measured 2026-12-04).
+fn placement_param(
+    operation: &str,
+    node_id: Option<&str>,
+    position: Option<Position>,
+    deprecated_priority: Option<i32>,
+) -> Result<Option<Position>, McpError> {
+    Position::resolve(position, deprecated_priority)
+        .map_err(|msg| tool_invalid_params(operation, node_id, msg))
 }
 
 fn tool_invalid_params(operation: &str, node_id: Option<&str>, msg: impl Into<String>) -> McpError {
@@ -2061,13 +2077,14 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Create a new node in Workflowy. PREFER passing `parent_id` directly to the destination over the create-then-move pattern: a single create with parent_id has half the failure surface of create-at-root + move (verified 2026-04-25 — a created-at-root MOC was stranded for hours when follow-up move calls were dropped at the transport layer). `parent_id` is REQUIRED (2026-06-16 hardening): pass the destination UUID/short-hash, or the empty string \"\" for the deliberate workspace-root choice. Omitting it or passing null is REJECTED with a field-named error — the old null/omit-means-root affordance was retired because a host that stripped or coerced the parameter could silently strand a write at the root. The success message always names the resolved parent (or 'workspace root') so the caller can audit placement before issuing follow-up moves. When reads/mutations have failed in the last 30 s the success message is suffixed `⚠ DEGRADED: …` — do NOT chain follow-up writes on the new UUID until `workflowy_status` confirms the previously-failing tool is back to `healthy`.")]
+    #[tool(description = "Create a new node in Workflowy. PREFER passing `parent_id` directly to the destination over the create-then-move pattern: a single create with parent_id has half the failure surface of create-at-root + move (verified 2026-04-25 — a created-at-root MOC was stranded for hours when follow-up move calls were dropped at the transport layer). `parent_id` is REQUIRED (2026-06-16 hardening): pass the destination UUID/short-hash, or the empty string \"\" for the deliberate workspace-root choice. Omitting it or passing null is REJECTED with a field-named error — the old null/omit-means-root affordance was retired because a host that stripped or coerced the parameter could silently strand a write at the root. The success message always names the resolved parent (or 'workspace root') so the caller can audit placement before issuing follow-up moves. Placement among siblings is `position` (\"top\", \"bottom\" or a 0-based index), which the API honours; a create with no position lands at the TOP. `priority` is a deprecated alias for an integer position (the API discards a real `priority`). When reads/mutations have failed in the last 30 s the success message is suffixed `⚠ DEGRADED: …` — do NOT chain follow-up writes on the new UUID until `workflowy_status` confirms the previously-failing tool is back to `healthy`.")]
     async fn create_node(
         &self,
         Parameters(params): Parameters<CreateNodeParams>,
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "create_node", ToolKind::Write, params, {
         info!(name = %params.name, parent = %params.parent_id, "Creating node");
+        let position = placement_param("create_node", None, params.position, params.priority)?;
         // `parent_id` is a required NodeId (2026-06-16 hardening): omit/null
         // were rejected at the wire. The empty-string sentinel `""` is the
         // explicit "workspace root" choice; anything else resolves.
@@ -2140,14 +2157,17 @@ impl WorkflowyMcpServer {
             self.invalidate_for_mutation(&[pid.as_str()]);
         }
 
+        let opts = crate::api::CreateNodeOpts {
+            position,
+            layout_mode: params.layout.clone(),
+        };
         match self
             .client
-            .create_node_cancellable(
+            .create_node_with(
                 &params.name,
                 params.description.as_deref(),
                 resolved_parent.as_deref(),
-                params.priority,
-                params.layout.as_deref(),
+                &opts,
                 None,
                 None,
             )
@@ -2327,13 +2347,14 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Move a node to a new parent in Workflowy.")]
+    #[tool(description = "Move a node to a new parent in Workflowy. `position` (\"top\", \"bottom\", or the 0-based index the node should occupy after the move) is honoured, including within the same parent, so this is also the single-node reorder. `priority` is a deprecated alias for an integer position.")]
     async fn move_node(
         &self,
         Parameters(params): Parameters<MoveNodeParams>,
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "move_node", ToolKind::Write, params, {
         info!(node_id = %params.node_id, new_parent = %params.new_parent_id, "Moving node");
+        let position = placement_param("move_node", None, params.position, params.priority)?;
         let resolved_node = self.validate_and_resolve(&params.node_id).await?;
         let resolved_parent = self.validate_and_resolve(&params.new_parent_id).await?;
 
@@ -2360,7 +2381,7 @@ impl WorkflowyMcpServer {
 
         match self
             .client
-            .move_node(&resolved_node, &resolved_parent, params.priority)
+            .move_node(&resolved_node, &resolved_parent, position)
             .await
         {
             Ok(_) => {
@@ -2537,7 +2558,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Insert hierarchical content under a parent node. Content uses 2-space indentation for hierarchy — each indent level creates a child of the node above it. parent_id may be a UUID, a short hash, omitted, or null — the last two place the content at the workspace root, matching create_node and batch_create_nodes. PAYLOAD CAP: ≤80 lines per call. The 2026-05-04 cap reduction (formerly 200) tracks the empirically safe ceiling: payloads above ~80 lines were observed failing at the MCP transport layer with no diagnostic. Above the cap, the call returns a typed error with a chunking instruction; chunk to ≤80 lines and pass each batch's last_inserted_id as the next call's parent_id to keep the hierarchy stitched together. Bounded by an end-to-end budget (~210 s) so a flaky upstream cannot wedge the call past the MCP client's 4-min hard timeout. On timeout the response carries a structured partial-success payload (created_count, total_count, last_inserted_id, error) instead of returning bare 'no result received' — the caller can resume from where it stopped.")]
+    #[tool(description = "Insert hierarchical content under a parent node. Content uses 2-space indentation for hierarchy — each indent level creates a child of the node above it. parent_id is required: a UUID, a short hash, or \"\" for the workspace root. Every line is created with an explicit position, so the content lands in INPUT ORDER; `position` places the top-level group: \"bottom\" (default, after existing children, so a second chunk under the same parent continues in order), \"top\", or a 0-based index. PAYLOAD CAP: ≤80 lines per call. The 2026-05-04 cap reduction (formerly 200) tracks the empirically safe ceiling: payloads above ~80 lines were observed failing at the MCP transport layer with no diagnostic. Above the cap, the call returns a typed error with a chunking instruction; chunk to ≤80 lines and pass each batch's last_inserted_id as the next call's parent_id to keep the hierarchy stitched together. Bounded by an end-to-end budget (~210 s) so a flaky upstream cannot wedge the call past the MCP client's 4-min hard timeout. On timeout the response carries a structured partial-success payload (created_count, total_count, last_inserted_id, error) instead of returning bare 'no result received' — the caller can resume from where it stopped.")]
     async fn insert_content(
         &self,
         Parameters(params): Parameters<InsertContentParams>,
@@ -2588,6 +2609,7 @@ impl WorkflowyMcpServer {
             &self.client,
             resolved_parent.as_deref(),
             parsed,
+            params.position.unwrap_or(Position::Bottom),
             &ctx,
         )
         .await
@@ -2990,6 +3012,7 @@ impl WorkflowyMcpServer {
                     &self.client,
                     &target_id,
                     content,
+                    params.position.unwrap_or(Position::Bottom),
                     &ctx,
                 )
                 .await
@@ -4107,19 +4130,26 @@ impl WorkflowyMcpServer {
         }
         // Validate every node id eagerly so we don't waste round-trips
         // on a known-bad batch.
+        let mut placements: Vec<Option<Position>> = Vec::with_capacity(params.operations.len());
         for op in &params.operations {
             // `parent_id` is a required NodeId; `""` is the explicit
             // workspace-root sentinel (skip UUID-shape validation for it).
             if !op.parent_id.is_empty() {
                 check_node_id(&op.parent_id)?;
             }
+            placements.push(placement_param(
+                "batch_create_nodes",
+                None,
+                op.position,
+                op.priority,
+            )?);
         }
 
         // Resolve short-hash parents up front so the batch sees full UUIDs.
         // The resolver is async (it may walk the workspace on a short-hash
         // miss), so we resolve sequentially before the batch dispatches.
         let mut resolved_ops: Vec<BatchCreateOp> = Vec::with_capacity(params.operations.len());
-        for o in params.operations.into_iter() {
+        for (o, position) in params.operations.into_iter().zip(placements) {
             // Per-op `parent_id` is a required NodeId (2026-06-16 hardening):
             // omit/null rejected at the wire. `""` = explicit workspace root.
             let parent_id = if o.parent_id.is_empty() {
@@ -4131,7 +4161,8 @@ impl WorkflowyMcpServer {
                 name: o.name,
                 description: o.description,
                 parent_id,
-                priority: o.priority,
+                position,
+                layout_mode: None,
             });
         }
 
@@ -4398,9 +4429,17 @@ impl WorkflowyMcpServer {
             // (an unknown kind there triggers rollback, matching the
             // pre-lift behaviour pinned by
             // `transaction_rejects_unknown_op_kind`).
-            let mut resolved_ops: Vec<crate::workflows::TxnOp> =
+            // Fold every op's placement first, so a bad one refuses the
+            // whole transaction before any id is resolved or anything is
+            // written (nothing to roll back).
+            let mut placements: Vec<Option<Position>> =
                 Vec::with_capacity(params.operations.len());
             for op in &params.operations {
+                placements.push(placement_param("transaction", None, op.position, op.priority)?);
+            }
+            let mut resolved_ops: Vec<crate::workflows::TxnOp> =
+                Vec::with_capacity(params.operations.len());
+            for (op, position) in params.operations.iter().zip(placements) {
                 let node_id = match &op.node_id {
                     Some(raw) => Some(self.resolve_node_ref(raw).await?),
                     None => None,
@@ -4420,7 +4459,7 @@ impl WorkflowyMcpServer {
                     new_parent_id,
                     name: op.name.clone(),
                     description: op.description.clone(),
-                    priority: op.priority,
+                    position,
                     expect_name: op.expect_name.clone(),
                 });
             }
@@ -4613,7 +4652,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Place a set of nodes in a specific order under a given parent. Pass `parent_id` plus `node_ids` in the desired head-first order — the 0th id becomes the first child of `parent_id`, the last id ends up after every other id in the list. Side effect: ids not currently under `parent_id` are reparented (the call is built on `move_node`, so this is a reorder + gather primitive). Implementation: walks the desired list in REVERSE issuing `priority=0` for each move, which avoids the self-fighting problem of the naive forward `priority=0,1,2,…` loop on Workflowy's renormalising priority semantics. Capped at 200 ids per call; chunk above that. Returns per-id status (ok/error/skipped) so partial outcomes are inspectable.")]
+    #[tool(description = "Place a set of nodes in a specific order under a given parent. Pass `parent_id` plus `node_ids` in the desired head-first order — the 0th id becomes the first child of `parent_id`, the last id ends up after every other id in the list. Side effect: ids not currently under `parent_id` are reparented (the call is built on `move_node`, so this is a reorder + gather primitive). Implementation: walks the desired list in REVERSE moving each node to `position: \"top\"`, so the listed nodes end at the head in the order given. To move ONE node to a given index, `move_node` with `position` is enough. Capped at 200 ids per call; chunk above that. Returns per-id status (ok/error/skipped) so partial outcomes are inspectable.")]
     async fn reorder_nodes(
         &self,
         Parameters(params): Parameters<ReorderNodesParams>,
@@ -4638,7 +4677,7 @@ impl WorkflowyMcpServer {
 
             let cancel_guard = self.cancel_registry.guard();
             let ctx = crate::workflows::WorkflowContext::new(Some(&cancel_guard), None);
-            let (outcome, footprint) = crate::workflows::reorder_nodes_via_priority(
+            let (outcome, footprint) = crate::workflows::reorder_nodes_via_position(
                 &self.client,
                 &resolved_parent,
                 &resolved_ids,
@@ -5278,6 +5317,7 @@ impl WorkflowyMcpServer {
         Parameters(params): Parameters<CreateMirrorParams>,
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "create_mirror", ToolKind::Bulk, params, {
+        let position = placement_param("create_mirror", None, params.position, params.priority)?;
         // Resolve both endpoints through the same path every other
         // tool uses so short hashes / UUIDs are accepted with consistent
         // error envelopes. `target_parent_id` is a required NodeId
@@ -5341,7 +5381,7 @@ impl WorkflowyMcpServer {
             &self.client,
             &canonical_id,
             target_parent.as_deref(),
-            params.priority,
+            position,
             params.pillar.as_deref(),
             &ctx,
         )
@@ -5958,7 +5998,7 @@ mod tests {
         assert_eq!(params.search_query, "Office");
         assert!(params.content.contains("Sub-task"));
         assert_eq!(params.selection, Some(1));
-        assert_eq!(params.position.as_deref(), Some("top"));
+        assert_eq!(params.position, Some(Position::Top));
     }
 
     #[test]
@@ -7182,6 +7222,7 @@ mod tests {
                 description: None,
                 parent_id: NodeId::from("ffffffffffff"),
                 priority: None,
+                position: None,
                 layout: None,
                 idempotency_key: None,
             }))
@@ -7264,6 +7305,43 @@ mod tests {
 
     fn other_valid_id() -> &'static str {
         "550e8400-e29b-41d4-a716-446655440001"
+    }
+
+    /// `priority` survives in 3.0 only as a deprecated alias for an integer
+    /// `position`. Supplying both, or a negative priority, is refused with
+    /// the structured invalid-params envelope at the boundary, before any id
+    /// is resolved or any request is sent (the test server points at an
+    /// unreachable host, so reaching the wire would fail differently).
+    #[tokio::test]
+    async fn placement_conflict_and_negative_priority_are_refused_before_any_write() {
+        let server = new_test_server();
+        let both = server
+            .create_node(Parameters(CreateNodeParams {
+                name: "x".into(),
+                description: None,
+                parent_id: NodeId::from(""),
+                priority: Some(1),
+                position: Some(Position::Top),
+                layout: None,
+                idempotency_key: None,
+            }))
+            .await
+            .expect_err("position and priority together must be refused");
+        assert_eq!(both.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(both.data.as_ref().unwrap()["proximate_cause"], "invalid_params");
+        assert!(both.message.contains("position"), "names the field: {}", both.message);
+
+        let negative = server
+            .move_node(Parameters(MoveNodeParams {
+                node_id: NodeId::from(valid_id()),
+                new_parent_id: NodeId::from(other_valid_id()),
+                priority: Some(-1),
+                position: None,
+            }))
+            .await
+            .expect_err("a negative priority must be refused");
+        assert_eq!(negative.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(negative.data.as_ref().unwrap()["operation"], "move_node");
     }
 
     #[test]
@@ -7800,6 +7878,7 @@ mod tests {
             node_id: NodeId::from(""),
             new_parent_id: NodeId::from(other_valid_id()),
             priority: None,
+            position: None,
         };
         let err = server.move_node(Parameters(params)).await.expect_err("bad id must reject");
         let msg = err.to_string().to_lowercase();
@@ -8109,6 +8188,7 @@ mod tests {
                 canonical_node_id: NodeId::from(id),
                 target_parent_id: NodeId::from(id),
                 priority: None,
+                position: None,
                 pillar: None,
                 dry_run: None,
             }))
@@ -8259,12 +8339,14 @@ mod tests {
             description: None,
             parent_id: NodeId::from("not-a-uuid"),
             priority: None,
+            position: None,
         };
         let good = BatchCreateOpParams {
             name: "y".to_string(),
             description: None,
             parent_id: NodeId::from(""),
             priority: None,
+            position: None,
         };
         let err = server
             .batch_create_nodes(Parameters(BatchCreateNodesParams {
@@ -8299,6 +8381,7 @@ mod tests {
                     name: None,
                     description: None,
                     priority: None,
+                    position: None,
                     expect_name: None,
                 }],
             }))
@@ -8331,6 +8414,7 @@ mod tests {
                     name: None,
                     description: None,
                     priority: None,
+                    position: None,
                     expect_name: None,
                 }],
             }))
@@ -9387,6 +9471,7 @@ mod tests {
         let params = InsertContentParams {
             parent_id: NodeId::from("550e8400-e29b-41d4-a716-446655440000"),
             content,
+            position: None,
         };
         let err = server
             .insert_content(Parameters(params))
@@ -9579,6 +9664,7 @@ mod load_tests {
             .insert_content(Parameters(InsertContentParams {
                 parent_id: NodeId::from(""),
                 content: "alpha\nbeta".to_string(),
+                position: None,
             }))
             .await
             .expect("insert succeeds");
@@ -9748,6 +9834,7 @@ mod load_tests {
             .insert_content(Parameters(InsertContentParams {
                 parent_id: NodeId::from(""), // workspace root sentinel
                 content: "a\nb".to_string(),
+                position: None,
             }))
             .await
             .expect("handler returns Ok (the error-partial is is_error:true, not Err)");
@@ -9819,6 +9906,7 @@ mod load_tests {
             description: None,
             parent_id: NodeId::from(""),
             priority: None,
+            position: None,
             layout: None,
             idempotency_key: Some(key.to_string()),
         };
@@ -10419,6 +10507,7 @@ mod load_tests {
                 node_id: NodeId::from(target_uuid),
                 new_parent_id: NodeId::from(target_uuid),
                 priority: None,
+                position: None,
             }))
             .await
             .expect_err("404 must surface a tool_error");
@@ -10645,6 +10734,7 @@ mod load_tests {
                     name: None,
                     description: None,
                     priority: None,
+                    position: None,
                     expect_name: None,
                 }],
             }))
@@ -10730,7 +10820,14 @@ mod load_tests {
         let started = Instant::now();
         let deadline = Instant::now() + Duration::from_millis(300);
         let result = client
-            .create_node_cancellable("hello", None, None, None, None, None, Some(deadline))
+            .create_node_with(
+                "hello",
+                None,
+                None,
+                &crate::api::CreateNodeOpts::default(),
+                None,
+                Some(deadline),
+            )
             .await;
         let elapsed = started.elapsed();
 
@@ -10800,6 +10897,7 @@ mod load_tests {
             .insert_content(Parameters(InsertContentParams {
                 parent_id: NodeId::from(id_a()),
                 content: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5".to_string(),
+                position: None,
             }))
             .await
             .expect("partial-success returns Ok with structured payload, not Err");
@@ -10861,6 +10959,7 @@ mod load_tests {
                     description: None,
                     parent_id: NodeId::from(""),
                     priority: None,
+                    position: None,
                     layout: None,
                     idempotency_key: None,
                 }))
@@ -11282,6 +11381,7 @@ mod load_tests {
                 .insert_content(Parameters(InsertContentParams {
                     parent_id: NodeId::from(id_a()),
                     content: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5".to_string(),
+                    position: None,
                 }))
                 .await
         });

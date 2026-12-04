@@ -39,6 +39,163 @@ pub struct CreateMirrorResponse {
     pub origin_id: String,
 }
 
+/// Sibling placement for a create, a move or a native mirror: the API's
+/// `position` field.
+///
+/// **Why this type exists (measured against production 2026-12-04).**
+/// `POST /nodes` and `POST /nodes/{id}/move` honour `position`: three creates
+/// carrying `position` 0, 1, 2 read back A, B, C, and `"bottom"` appends;
+/// a same-parent move of D with `position: 1` turned A, B, C, D into
+/// A, D, B, C. The `priority` field this server used to send is not in the
+/// API reference and is DISCARDED: creates carrying `priority` 0, 1, 2 read
+/// back C, B, A, identical to sending nothing, because a create with no
+/// placement lands at the head. `priority` is therefore never sent on the
+/// wire again; the public `priority` parameters survive only as a
+/// deprecated alias for an integer position (see [`Position::resolve`]).
+///
+/// Accepted forms: `"top"`, `"bottom"`, or a non-negative integer (as a JSON
+/// number or a numeric string, since some hosts stringify integers). An
+/// integer is the 0-based index the node occupies among its siblings after
+/// the write. Anything else is refused at the deserialiser, before any
+/// write. Native mirrors accept only `top` / `bottom` (API reference); the
+/// mirror handler checks [`Position::is_edge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Top,
+    Bottom,
+    Index(u32),
+}
+
+impl Position {
+    /// Parse the string form: `"top"`, `"bottom"` or a non-negative integer.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "top" => Ok(Position::Top),
+            "bottom" => Ok(Position::Bottom),
+            _ => raw.parse::<u32>().map(Position::Index).map_err(|_| {
+                format!(
+                    "invalid position {:?}; expected \"top\", \"bottom\" or a non-negative integer",
+                    raw
+                )
+            }),
+        }
+    }
+
+    /// Parse a JSON value. `null` and `""` mean "not supplied" (`Ok(None)`),
+    /// matching the lenient-integer convention the other optional params use.
+    pub fn from_json(v: &serde_json::Value) -> Result<Option<Self>, String> {
+        match v {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::String(s) if s.is_empty() => Ok(None),
+            serde_json::Value::String(s) => Position::parse(s).map(Some),
+            serde_json::Value::Number(n) => match n.as_u64() {
+                Some(u) if u <= u32::MAX as u64 => Ok(Some(Position::Index(u as u32))),
+                _ => Err(format!(
+                    "invalid position {}; expected \"top\", \"bottom\" or a non-negative integer",
+                    n
+                )),
+            },
+            other => Err(format!(
+                "invalid position {}; expected \"top\", \"bottom\" or a non-negative integer",
+                other
+            )),
+        }
+    }
+
+    /// The value sent on the wire: a string for the edges, a number for an index.
+    pub fn to_wire(self) -> serde_json::Value {
+        match self {
+            Position::Top => serde_json::json!("top"),
+            Position::Bottom => serde_json::json!("bottom"),
+            Position::Index(i) => serde_json::json!(i),
+        }
+    }
+
+    /// `top` or `bottom` — the only forms the native-mirror endpoint accepts.
+    pub fn is_edge(self) -> bool {
+        matches!(self, Position::Top | Position::Bottom)
+    }
+
+    /// Fold the deprecated `priority` alias into a position. `priority` was
+    /// never honoured upstream (see the type docs), so the only faithful
+    /// reading of a caller's `priority: n` is "put it at index n", which is
+    /// what the parameter's description always promised. Supplying both is
+    /// refused rather than silently preferring one; a negative priority is
+    /// refused because no index is negative.
+    pub fn resolve(position: Option<Position>, deprecated_priority: Option<i32>) -> Result<Option<Position>, String> {
+        match (position, deprecated_priority) {
+            (Some(_), Some(_)) => Err(
+                "pass `position` only: `priority` is a deprecated alias for an integer position, and both were supplied"
+                    .to_string(),
+            ),
+            (Some(p), None) => Ok(Some(p)),
+            (None, Some(p)) if p < 0 => Err(format!(
+                "priority {} is negative; `priority` is a deprecated alias for a non-negative integer position (pass `position` instead)",
+                p
+            )),
+            (None, Some(p)) => Ok(Some(Position::Index(p as u32))),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Position::Top => f.write_str("top"),
+            Position::Bottom => f.write_str("bottom"),
+            Position::Index(i) => write!(f, "{}", i),
+        }
+    }
+}
+
+impl Serialize for Position {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        self.to_wire().serialize(ser)
+    }
+}
+
+impl<'de> Deserialize<'de> for Position {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(de)?;
+        match Position::from_json(&v).map_err(serde::de::Error::custom)? {
+            Some(p) => Ok(p),
+            None => Err(serde::de::Error::custom(
+                "position must not be null or empty; expected \"top\", \"bottom\" or a non-negative integer",
+            )),
+        }
+    }
+}
+
+/// `deserialize_with` helper for `Option<Position>` fields: `null`, `""` and
+/// omission (with `#[serde(default)]`) are `None`; anything else must parse.
+pub fn de_opt_position<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Position>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(de)?;
+    match v {
+        None => Ok(None),
+        Some(v) => Position::from_json(&v).map_err(serde::de::Error::custom),
+    }
+}
+
+impl schemars::JsonSchema for Position {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Position")
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "string", "enum": ["top", "bottom"] },
+                { "type": "integer", "minimum": 0 }
+            ]
+        })
+    }
+}
+
 /// Newtype wrapper for Workflowy node IDs (UUIDs).
 /// Provides type safety to prevent mixing node IDs with arbitrary strings.
 ///
@@ -332,6 +489,38 @@ pub type ChildrenIndex = HashMap<String, Vec<String>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn position_accepts_edges_and_non_negative_integers_only() {
+        assert_eq!(Position::parse("top"), Ok(Position::Top));
+        assert_eq!(Position::parse("bottom"), Ok(Position::Bottom));
+        assert_eq!(Position::parse("3"), Ok(Position::Index(3)));
+        for bad in ["Top", "first", "-1", "1.5", " top"] {
+            assert!(Position::parse(bad).is_err(), "{bad} must be refused");
+        }
+        let v: Position = serde_json::from_str("2").unwrap();
+        assert_eq!(v, Position::Index(2));
+        let v: Position = serde_json::from_str(r#""7""#).unwrap();
+        assert_eq!(v, Position::Index(7), "stringified integers are accepted");
+        assert!(serde_json::from_str::<Position>("-1").is_err());
+        assert!(serde_json::from_str::<Position>("true").is_err());
+        assert!(serde_json::from_str::<Position>("null").is_err());
+        assert_eq!(Position::Index(4).to_wire(), serde_json::json!(4));
+        assert_eq!(Position::Bottom.to_wire(), serde_json::json!("bottom"));
+        assert!(Position::Top.is_edge() && !Position::Index(0).is_edge());
+    }
+
+    #[test]
+    fn deprecated_priority_maps_to_an_integer_position() {
+        assert_eq!(Position::resolve(None, Some(3)), Ok(Some(Position::Index(3))));
+        assert_eq!(Position::resolve(Some(Position::Top), None), Ok(Some(Position::Top)));
+        assert_eq!(Position::resolve(None, None), Ok(None));
+        assert!(Position::resolve(None, Some(-1)).is_err(), "no index is negative");
+        assert!(
+            Position::resolve(Some(Position::Bottom), Some(0)).is_err(),
+            "both supplied is refused rather than silently preferring one"
+        );
+    }
     use serde_json::json;
 
     // --- NodeId tests ---
