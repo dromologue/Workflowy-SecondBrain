@@ -476,6 +476,10 @@ pub const NON_DIAGNOSTIC_MCP_TOOLS: &[&str] = &[
     "audit_mirrors",
     "create_mirror",
     "review",
+    // 3.0 (2026-12-04)
+    "list_targets",
+    "remove_mirror",
+    "created_since",
 ];
 
 /// TTL for `create_node` idempotency-key entries (10 min). The window must
