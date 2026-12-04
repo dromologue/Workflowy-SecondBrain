@@ -14,3 +14,9 @@ git -C "$root" add dist/wflow.skill.zip
 # it loaded, so two copies with different rules is worse than one with none.
 # Skips any target that is not checked out; --self-test proves it goes red.
 sh "$root/scripts/check-method-sync.sh"
+
+# Secret guard. This repository is public: refuse any commit that stages an
+# env file or carries the configured Workflowy API key, a bearer token, or a
+# private key. The key's value is read from the environment or .env and is
+# never printed. Override only by fixing the staged change, never --no-verify.
+sh "$root/scripts/check-staged-secrets.sh"

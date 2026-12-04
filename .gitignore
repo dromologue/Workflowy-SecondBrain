@@ -1,4 +1,3 @@
-node_modules/
 # dist/* (not dist/) so a file can be re-included below — gitignore never
 # looks inside a directory that's itself excluded.
 dist/*
@@ -12,13 +11,17 @@ dist/daily-second-brain-workflow.dispatch.md
 # stays ignored, including the personal file named explicitly above.
 !dist/wflow.skill.zip
 .env
+.env.*
+!.env.example
 *.log
 .DS_Store
 coverage/
 target/
 
-# Claude Code skills live in ~/.claude/skills/, not in the repo.
+# Claude Code skills live in ~/.claude/skills/, not in the repo; agent
+# worktrees are scratch checkouts.
 .claude/skills/
+.claude/worktrees/
 
 # wflow eval suite — behavioural tests for a separate skill, pulled
 # in by tooling but not intended to be tracked here.

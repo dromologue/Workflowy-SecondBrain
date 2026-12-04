@@ -13,6 +13,13 @@
 #           outside the paths listed in TARGETS (a copy this script has never
 #           heard of drifts silently).
 #
+# TARGETS defaults to the standard install location of a personal wflow skill,
+# ~/.claude/skills/wflow/SKILL.md (a symlink is followed). Set
+# WFLOW_METHOD_SYNC_TARGETS to a space-separated list to check other copies
+# instead, e.g. from the repository that authors them. A hardcoded path to one
+# person's checkout used to sit here; when that checkout moved, the check went
+# on reporting "skipped" and compared nothing for weeks.
+#
 # Skips a target that is not checked out, like bin/check-twin-schema: a
 # missing sibling repo is a normal clone, not a fault.
 # Run with --self-test to prove it goes red.
@@ -20,7 +27,7 @@ set -e
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 CANONICAL="$root/templates/skills/wflow/SKILL.md"
-TARGETS="$HOME/code/secondBrain/skills/wflow/SKILL.md"
+TARGETS="${WFLOW_METHOD_SYNC_TARGETS:-$HOME/.claude/skills/wflow/SKILL.md}"
 
 extract() {
   awk '/BEGIN SHARED METHOD BLOCK/{f=1;next} /END SHARED METHOD BLOCK/{f=0} f' "$1"
