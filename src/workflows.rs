@@ -1127,9 +1127,27 @@ pub enum TransactionOutcome {
     RolledBack {
         failed_at_index: usize,
         error: String,
+        /// The failed step's cause, classified as the MCP error envelope
+        /// classifies it (`utils::error_class`), so a caller can route on a
+        /// rolled-back transaction the way it routes on a failed tool call.
+        proximate_cause: &'static str,
+        retryable: bool,
+        /// Present when the cause has a specific recovery (`has_mirrors`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<&'static str>,
         applied_before_failure: Vec<serde_json::Value>,
         rollback: Vec<serde_json::Value>,
     },
+}
+
+/// Cause, retryability and (where one exists) the recovery hint for a
+/// failed write, as a transaction step, rollback step or bulk entry reports
+/// it. One classifier for all three, shared with the MCP error envelope.
+fn failure_class(err: &WorkflowyError) -> (&'static str, bool, Option<&'static str>) {
+    use crate::utils::error_class::{ProximateCause, HAS_MIRRORS_HINT};
+    let cause = ProximateCause::from_error_message(&err.to_string());
+    let hint = matches!(cause, ProximateCause::HasMirrors).then_some(HAS_MIRRORS_HINT);
+    (cause.as_str(), cause.is_retryable(), hint)
 }
 
 /// Apply a sequence of operations with best-effort atomicity. On the
@@ -1182,14 +1200,32 @@ pub async fn run_transaction(
                             rollback_log
                                 .push(json!({ "ok": true, "summary": summary }));
                         }
-                        Err(re) => rollback_log
-                            .push(json!({ "ok": false, "error": re.to_string() })),
+                        Err(re) => {
+                            // A rollback delete meets the same has-mirrors
+                            // refusal as a forward one if the created node
+                            // was mirrored meanwhile; say so, with the fix.
+                            let (cause, retryable, hint) = failure_class(&re);
+                            let mut entry = json!({
+                                "ok": false,
+                                "error": re.to_string(),
+                                "proximate_cause": cause,
+                                "retryable": retryable,
+                            });
+                            if let Some(h) = hint {
+                                entry["hint"] = json!(h);
+                            }
+                            rollback_log.push(entry);
+                        }
                     }
                 }
+                let (proximate_cause, retryable, hint) = failure_class(&err);
                 return Ok((
                     TransactionOutcome::RolledBack {
                         failed_at_index: idx,
                         error: err.to_string(),
+                        proximate_cause,
+                        retryable,
+                        hint,
                         applied_before_failure: applied_results,
                         rollback: rollback_log,
                     },
@@ -1493,6 +1529,22 @@ pub struct BulkOpResult {
     /// uses these to build a JSON list of `{ id, name, path }` items
     /// when the response shape calls for it.
     pub affected_ids: Vec<String>,
+    /// One entry per node whose write failed, with its classified cause.
+    /// Before 3.0 a failure was only the gap between `matched_count` and
+    /// `affected_count`, so a delete refused for native mirrors looked the
+    /// same as a transient blip, and nothing said how to clear it.
+    pub failures: Vec<BulkOpFailure>,
+}
+
+/// A node `apply_bulk_op` could not change, and why.
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkOpFailure {
+    pub id: String,
+    pub proximate_cause: &'static str,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
+    pub error: String,
 }
 
 /// Apply `op` to each node in `nodes` and return how many succeeded.
@@ -1521,6 +1573,7 @@ pub async fn apply_bulk_op(
     let mut footprint = MutationFootprint::new();
     let mut affected = 0usize;
     let mut affected_ids = Vec::with_capacity(nodes.len());
+    let mut failures: Vec<BulkOpFailure> = Vec::new();
     // The remove-tag pattern depends only on `operation_tag`, which is fixed
     // for the whole bulk operation — compile it ONCE here rather than per node
     // inside the loop. `None` when the op isn't RemoveTag or the tag is empty.
@@ -1530,21 +1583,21 @@ pub async fn apply_bulk_op(
         None
     };
     for node in nodes {
-        let success = match op {
-            BulkOp::Delete => client.delete_node(&node.id).await.is_ok(),
+        let outcome: Result<()> = match op {
+            BulkOp::Delete => client.delete_node(&node.id).await.map(|_| ()),
             // Verified (2026-09-14): a node whose read-back still shows the
             // old state counts as a FAILURE in `affected`.
-            BulkOp::Complete => client.set_completion_verified(&node.id, true).await.is_ok(),
-            BulkOp::Uncomplete => client.set_completion_verified(&node.id, false).await.is_ok(),
+            BulkOp::Complete => client.set_completion_verified(&node.id, true).await.map(|_| ()),
+            BulkOp::Uncomplete => client.set_completion_verified(&node.id, false).await.map(|_| ()),
             BulkOp::AddTag => {
                 let tag = operation_tag.expect("validated by requires_tag check above");
                 // Whole-tag idempotency via the shared helper: `None` means
                 // the node already carries the tag (skip the write, count as
                 // success); `Some(new_name)` is the appended form.
                 match crate::utils::tag_parser::add_tag_to_name(&node.name, tag) {
-                    None => true,
+                    None => Ok(()),
                     Some(new_name) => {
-                        client.edit_node(&node.id, Some(&new_name), None).await.is_ok()
+                        client.edit_node(&node.id, Some(&new_name), None).await.map(|_| ())
                     }
                 }
             }
@@ -1555,10 +1608,20 @@ pub async fn apply_bulk_op(
                     Some(re) => crate::utils::tag_parser::strip_tag_with_regex(re, &node.name),
                     None => node.name.clone(),
                 };
-                client.edit_node(&node.id, Some(&new_name), None).await.is_ok()
+                client.edit_node(&node.id, Some(&new_name), None).await.map(|_| ())
             }
         };
-        if success {
+        if let Err(e) = &outcome {
+            let (proximate_cause, retryable, hint) = failure_class(e);
+            failures.push(BulkOpFailure {
+                id: node.id.clone(),
+                proximate_cause,
+                retryable,
+                hint,
+                error: e.to_string(),
+            });
+        }
+        if outcome.is_ok() {
             affected += 1;
             affected_ids.push(node.id.clone());
             footprint.invalidate_node(&node.id);
@@ -1572,6 +1635,7 @@ pub async fn apply_bulk_op(
             matched_count: nodes.len(),
             affected_count: affected,
             affected_ids,
+            failures,
         },
         footprint,
     ))
@@ -3966,5 +4030,103 @@ mod tests {
                 "{why} must be refused as invalid input"
             );
         }
+    }
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn has_mirrors_400() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "code": "invalid_request",
+            "message": "Cannot delete a node that has mirrors"
+        }))
+    }
+
+    /// A transaction whose delete meets the has-mirrors refusal rolls back
+    /// and says why, with the recovery; and a rollback delete refused the
+    /// same way reports it on its own log entry rather than as a bare string.
+    #[tokio::test]
+    async fn transaction_delete_and_rollback_report_has_mirrors() {
+        let mock = MockServer::start().await;
+        let created = "880e8400-e29b-41d4-a716-446655440008";
+        let mirrored = "990e8400-e29b-41d4-a716-446655440009";
+        Mock::given(method("POST"))
+            .and(path("/nodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"item_id": created})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{mirrored}")))
+            .respond_with(has_mirrors_400())
+            .mount(&mock)
+            .await;
+        // The rollback's delete of the created node: mirrored meanwhile.
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{created}")))
+            .respond_with(has_mirrors_400())
+            .mount(&mock)
+            .await;
+        let client = WorkflowyClient::new(mock.uri(), "test-key".to_string()).unwrap();
+        let op = |kind: &str, node_id: Option<&str>, name: Option<&str>| TxnOp {
+            op: kind.to_string(),
+            node_id: node_id.map(String::from),
+            parent_id: None,
+            new_parent_id: None,
+            name: name.map(String::from),
+            description: None,
+            position: None,
+            expect_name: None,
+        };
+        let (outcome, _) = run_transaction(
+            &client,
+            vec![op("create", None, Some("scratch")), op("delete", Some(mirrored), None)],
+            &WorkflowContext::default(),
+        )
+        .await
+        .expect("a rolled-back transaction is Ok");
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["status"], "rolled_back", "{v}");
+        assert_eq!(v["failed_at_index"], 1);
+        assert_eq!(v["proximate_cause"], "has_mirrors", "{v}");
+        assert_eq!(v["retryable"], false);
+        assert!(v["hint"].as_str().unwrap_or_default().contains("remove_mirror"), "{v}");
+        let rb = &v["rollback"][0];
+        assert_eq!(rb["ok"], false, "{v}");
+        assert_eq!(rb["proximate_cause"], "has_mirrors", "{v}");
+        assert!(rb["hint"].as_str().unwrap_or_default().contains("remove_mirror"), "{v}");
+    }
+
+    /// A bulk delete names each node it could not delete and why, so a
+    /// node refused for its mirrors is not a silent gap in `affected_count`.
+    #[tokio::test]
+    async fn bulk_delete_names_has_mirrors_failures() {
+        let mock = MockServer::start().await;
+        let ok_id = "aa0e8400-e29b-41d4-a716-44665544000a";
+        let mirrored = "bb0e8400-e29b-41d4-a716-44665544000b";
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{ok_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{mirrored}")))
+            .respond_with(has_mirrors_400())
+            .mount(&mock)
+            .await;
+        let client = WorkflowyClient::new(mock.uri(), "test-key".to_string()).unwrap();
+        let nodes = vec![
+            WorkflowyNode { id: ok_id.to_string(), name: "a".into(), ..Default::default() },
+            WorkflowyNode { id: mirrored.to_string(), name: "b".into(), ..Default::default() },
+        ];
+        let (result, _) = apply_bulk_op(&client, BulkOp::Delete, &nodes, None, &WorkflowContext::default())
+            .await
+            .expect("bulk apply");
+        assert_eq!(result.affected_count, 1);
+        assert_eq!(result.failures.len(), 1);
+        let f = &result.failures[0];
+        assert_eq!(f.id, mirrored);
+        assert_eq!(f.proximate_cause, "has_mirrors");
+        assert!(!f.retryable);
+        assert!(f.hint.unwrap_or_default().contains("remove_mirror"));
     }
 }

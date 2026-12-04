@@ -425,6 +425,10 @@ fn classify_operational_error(err_str: &str) -> ErrorClassification {
              the node was NOT modified as requested. Re-read the node, then re-issue; if it \
              recurs the API is ignoring the field and the wire shape needs fixing",
         ),
+        ProximateCause::HasMirrors => (
+            ErrorCode::INVALID_REQUEST,
+            crate::utils::error_class::HAS_MIRRORS_HINT,
+        ),
         ProximateCause::LockContention => (
             ErrorCode::INTERNAL_ERROR,
             "internal lock contention — retry shortly",
@@ -2364,7 +2368,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Delete a Workflowy node by its ID.")]
+    #[tool(description = "Delete a Workflowy node by its ID. The API refuses to delete a node that is, or has beneath it, the origin of native mirrors; that failure carries proximate_cause `has_mirrors` (not retryable) and a hint naming the recovery: remove each mirror in the origin's `data.mirror.mirror_ids` with remove_mirror, then delete.")]
     async fn delete_node(
         &self,
         Parameters(params): Parameters<DeleteNodeParams>,
@@ -3795,7 +3799,8 @@ impl WorkflowyMcpServer {
                     "matched_count": apply_result.matched_count,
                     "affected_count": apply_result.affected_count,
                     "operation": bulk_op.as_str(),
-                    "nodes_affected": affected_nodes
+                    "nodes_affected": affected_nodes,
+                    "failures": apply_result.failures
                 });
                 let result = with_truncation_envelope(payload, truncated, node_limit, truncation_reason);
                 Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]))
@@ -7192,6 +7197,10 @@ mod tests {
             (
                 "RetryExhausted: 3 attempts: API error 429: {\"error\":\"rate limit exceeded\",\"retry_after\":26}",
                 "rate_limited",
+            ),
+            (
+                "API error 400: {\"code\":\"invalid_request\",\"message\":\"Cannot delete a node that has mirrors\"}",
+                "has_mirrors",
             ),
         ];
         for (err_str, expected_cause) in cases {
@@ -12756,5 +12765,32 @@ mod load_tests {
             .expect_err("unknown layout_mode must be refused");
         assert!(err.to_string().contains("banner"), "{err}");
         assert!(mock.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    /// The API refuses to delete a node with native mirrors (measured
+    /// 2026-12-04). The envelope names the cause, says a plain retry will not
+    /// help, and names the recovery.
+    #[tokio::test]
+    async fn delete_node_reports_has_mirrors_with_its_recovery() {
+        let mock = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{}", id_a())))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "code": "invalid_request",
+                "message": "Cannot delete a node that has mirrors"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let server = server_against(&mock).await;
+        let err = server
+            .delete_node(Parameters(DeleteNodeParams { node_id: NodeId::from(id_a()), expect_name: None }))
+            .await
+            .expect_err("a delete refused for mirrors must fail");
+        let wire = serde_json::to_value(&err).expect("McpError serialises");
+        assert_eq!(wire["data"]["proximate_cause"], "has_mirrors", "{wire}");
+        assert_eq!(wire["data"]["retryable"], false, "{wire}");
+        let hint = wire["data"]["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains("remove_mirror") && hint.contains("mirror_ids"), "{hint}");
     }
 }

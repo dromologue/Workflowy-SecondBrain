@@ -2005,6 +2005,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                     "operation": bulk_op.as_str(),
                     "matched_count": apply_result.matched_count,
                     "affected_count": apply_result.affected_count,
+                    "failures": apply_result.failures,
                 }))?
             );
         }
