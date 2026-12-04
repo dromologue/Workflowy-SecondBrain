@@ -270,7 +270,7 @@
 - [x] **T-160 (Eval-driven 2026-04-25)**: 8-char short-hash IDs
   - The wflow eval suite (`Evals/evals.json`) and the wflow skill
     (`~/.claude/skills/wflow/SKILL.md`) reference canonical nodes by
-    8-char prefixes (e.g. `c1ef1ad5` for Tasks). Pre-fix, the server
+    8-char prefixes (e.g. `1a2b3c4d` for Tasks). Pre-fix, the server
     only accepted 12-char URL-suffix short hashes, so eval 1 (morning
     review) failed at the data layer.
   - `NameIndex` gained `by_prefix_hash` mapping the first 8 hex chars
@@ -292,7 +292,7 @@
     tail of handlers called only the validator and never piped the
     value through `resolve_node_ref`. The raw short hash then landed
     at the upstream API and 404'd. Caught when calling
-    `list_overdue(root_id="c1ef1ad5")` against a healthy server.
+    `list_overdue(root_id="1a2b3c4d")` against a healthy server.
   - **Affected handlers (all fixed):** `create_node` (parent_id),
     `insert_content` (parent_id), `search_nodes` (parent_id, was also
     missing the boundary check), `get_subtree`, `find_node`
@@ -346,7 +346,7 @@
     - **MCP handlers** in `src/server.rs`: `audit_mirrors` and `review`
       with new `AuditMirrorsParams` / `ReviewParams` structs. Default
       scope for both is the user's Distillations subtree
-      (`7e351f77-c7b4-4709-86a7-ea6733a63171`); `root_id` open for
+      (`<review-root-uuid>`); `root_id` open for
       narrower or wider scopes. Return JSON with `{scope, scanned,
       truncated, truncation_reason, ...}` plus the typed payload.
       Bucket (d) of `review` reads recent session-log files via a

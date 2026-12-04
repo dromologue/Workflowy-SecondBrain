@@ -6611,13 +6611,13 @@ mod tests {
         // 404-class error → resource_not_found code + propagation-lag hint.
         let err = tool_error(
             "get_node",
-            Some("d096140b-0ed4-498a-981d-582fc2a2c8d6"),
+            Some("2b3c4d5e-6f70-4a8b-9c0d-1e2f3a4b5c6d"),
             "API error 404: not found",
         );
         assert_eq!(err.code, ErrorCode::RESOURCE_NOT_FOUND);
         let data = err.data.expect("404 error must carry structured data");
         assert_eq!(data["operation"], "get_node");
-        assert_eq!(data["node_id"], "d096140b-0ed4-498a-981d-582fc2a2c8d6");
+        assert_eq!(data["node_id"], "2b3c4d5e-6f70-4a8b-9c0d-1e2f3a4b5c6d");
         let hint = data["hint"].as_str().expect("hint must be string");
         assert!(
             hint.contains("propagation lag") || hint.contains("not yet exist"),
@@ -7979,7 +7979,7 @@ mod tests {
         server.name_index.ingest(&[crate::types::WorkflowyNode {
             id: canonical_uuid.to_string(),
             name: "Specification without accountability".to_string(),
-            parent_id: Some("4ef32619-aaaa-bbbb-cccc-ddddeeeeffff".to_string()),
+            parent_id: Some("4d5e6f70-aaaa-bbbb-cccc-ddddeeeeffff".to_string()),
             ..Default::default()
         }]);
         // Simulate a walked node set that contains only the mirror.
@@ -7987,7 +7987,7 @@ mod tests {
             id: "e696eddf-8f32-46d5-8ecd-ff0df2dc1c5e".to_string(),
             name: "Specification without accountability".to_string(),
             description: Some(format!("mirror_of: {}", canonical_uuid)),
-            parent_id: Some("7f6d357c-77c6-4654-9c7e-8ec4be8b16e0".to_string()),
+            parent_id: Some("3c4d5e6f-7081-4b9c-8d0e-2f3a4b5c6d7e".to_string()),
             ..Default::default()
         }];
         let external = server.audit_mirrors_external_canonicals(&walked);
@@ -8014,7 +8014,7 @@ mod tests {
             id: "e696eddf-8f32-46d5-8ecd-ff0df2dc1c5e".to_string(),
             name: "Specification without accountability".to_string(),
             description: Some("mirror_of: cf07501e-4e1a-4914-b3a3-0157006680ad".to_string()),
-            parent_id: Some("7f6d357c-77c6-4654-9c7e-8ec4be8b16e0".to_string()),
+            parent_id: Some("3c4d5e6f-7081-4b9c-8d0e-2f3a4b5c6d7e".to_string()),
             ..Default::default()
         }];
         let empty_external = std::collections::HashMap::new();

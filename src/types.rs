@@ -460,7 +460,7 @@ mod tests {
     fn test_workflowy_node_deserialize_api_format() {
         // Simulates the actual Workflowy API response format
         let api_json = json!({
-            "id": "c1ef1ad5-ce38-8fed-bf6f-4737f286b86a",
+            "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
             "name": "Tasks",
             "note": "Some description",
             "parent_id": null,
@@ -473,7 +473,7 @@ mod tests {
         });
 
         let node: WorkflowyNode = serde_json::from_value(api_json).unwrap();
-        assert_eq!(node.id, "c1ef1ad5-ce38-8fed-bf6f-4737f286b86a");
+        assert_eq!(node.id, "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d");
         assert_eq!(node.name, "Tasks");
         // "note" maps to "description" via serde alias
         assert_eq!(node.description.as_deref(), Some("Some description"));

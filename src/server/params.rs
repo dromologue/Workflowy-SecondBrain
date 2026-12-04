@@ -656,7 +656,7 @@ pub struct NodeAtPathParams {
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Resolve a Workflowy internal link or short hash to its full node info — purpose-built for the 'I have a Workflowy URL, give me the node' workflow")]
 pub struct ResolveLinkParams {
-    #[schemars(description = "Workflowy URL fragment or short hash. Accepts: full URLs ('https://workflowy.com/#/c4ae1944b67e'), bare 12-char URL-suffix hashes ('c4ae1944b67e'), 8-char doc-form prefixes ('c4ae1944'), or full UUIDs (in which case it just looks up node info).")]
+    #[schemars(description = "Workflowy URL fragment or short hash. Accepts: full URLs ('https://workflowy.com/#/5e6f70819a0b'), bare 12-char URL-suffix hashes ('5e6f70819a0b'), 8-char doc-form prefixes ('5e6f7081'), or full UUIDs (in which case it just looks up node info).")]
     pub link: String,
     #[schemars(description = "Optional parent path to scope the resolution walk under, as a list of node names from root. E.g. ['Areas', 'Personal']. Resolved via node_at_path internally; the resolution walk runs only inside that subtree, which is dramatically faster than a full-workspace walk on big trees.")]
     pub search_parent_path: Option<Vec<String>>,

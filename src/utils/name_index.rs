@@ -25,8 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///   `workflowy.com/#/abc123def456`).
 /// - **8 hex chars** (`SHORT_HASH_LEN_PREFIX`) is the form humans use
 ///   in notes / docs / skills — the first segment of the canonical
-///   8-4-4-4-12 UUID layout (e.g. `c1ef1ad5` for
-///   `c1ef1ad5-ce38-8fed-bf6f-4737f286b86a`).
+///   8-4-4-4-12 UUID layout (e.g. `1a2b3c4d` for
+///   `1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d`).
 ///
 /// Both resolve via [`NameIndex::resolve_short_hash`] in `O(1)`.
 pub const SHORT_HASH_LEN_URL: usize = 12;
@@ -194,7 +194,7 @@ pub struct NameIndex {
     /// Prefix-hash → full UUID. Indexed by the first 8 hex chars of the
     /// UUID (the first segment of the canonical 8-4-4-4-12 layout).
     /// Documentation and skill files commonly use this form (e.g.
-    /// `c1ef1ad5` for `c1ef1ad5-…`). 8-char collisions are vanishingly
+    /// `1a2b3c4d` for `1a2b3c4d-…`). 8-char collisions are vanishingly
     /// rare in a 32-char hex space; on collision we keep the first
     /// observed mapping and return None for subsequent lookups so the
     /// caller can disambiguate via full UUID.
@@ -980,7 +980,7 @@ fn with_tmp_suffix(path: &Path) -> PathBuf {
 /// Compute the 8-char prefix form of a UUID (the first segment of the
 /// canonical 8-4-4-4-12 hyphenated layout). Returns `None` if the
 /// input isn't a valid UUID. This is the form humans use in docs and
-/// skill files (e.g. `c1ef1ad5` for `c1ef1ad5-…`).
+/// skill files (e.g. `1a2b3c4d` for `1a2b3c4d-…`).
 pub fn prefix_hash_of(node_id: &str) -> Option<String> {
     let stripped: String = node_id.chars().filter(|c| *c != '-').collect();
     if stripped.len() != 32 || !stripped.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1226,15 +1226,15 @@ mod tests {
 
     #[test]
     fn resolve_short_hash_accepts_8_char_prefix_form() {
-        // The wflow skill uses 8-char prefixes (e.g. `c1ef1ad5` for Tasks).
+        // The wflow skill uses 8-char prefixes (e.g. `1a2b3c4d` for Tasks).
         // Pre-fix, only 12-char trailing hashes resolved; this regression
         // guard catches a future revert.
         let idx = NameIndex::new();
-        let id = "c1ef1ad5-ce38-8fed-bf6f-4737f286b86a";
+        let id = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
         idx.ingest(&[node(id, "Tasks", None)]);
-        assert_eq!(idx.resolve_short_hash("c1ef1ad5").as_deref(), Some(id));
+        assert_eq!(idx.resolve_short_hash("1a2b3c4d").as_deref(), Some(id));
         // Hyphenated input strips to the same prefix.
-        assert_eq!(idx.resolve_short_hash("c1ef-1ad5").as_deref(), Some(id));
+        assert_eq!(idx.resolve_short_hash("1a2b-3c4d").as_deref(), Some(id));
     }
 
     #[test]
@@ -1242,17 +1242,17 @@ mod tests {
         // Two distinct UUIDs with the same 8-char prefix — refuse to guess.
         let idx = NameIndex::new();
         idx.ingest(&[
-            node("c1ef1ad5-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "Tasks-A", None),
-            node("c1ef1ad5-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Tasks-B", None),
+            node("1a2b3c4d-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "Tasks-A", None),
+            node("1a2b3c4d-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "Tasks-B", None),
         ]);
         assert!(
-            idx.resolve_short_hash("c1ef1ad5").is_none(),
+            idx.resolve_short_hash("1a2b3c4d").is_none(),
             "ambiguous prefix must return None, not silently pick one"
         );
         // Full UUID still resolves unambiguously.
         assert_eq!(
             idx.resolve_short_hash("aaaaaaaaaaaa").as_deref(),
-            Some("c1ef1ad5-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+            Some("1a2b3c4d-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         );
     }
 

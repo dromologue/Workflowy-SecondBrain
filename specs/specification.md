@@ -153,8 +153,8 @@ re-implementing them:
    `node_id` accepts three forms: full UUID (with or without hyphens),
    the **12-char URL-suffix** form Workflowy puts in URLs
    (`workflowy.com/#/abc123def456`), and the **8-char prefix** form
-   used widely in docs and skill files (e.g. `c1ef1ad5` for
-   `c1ef1ad5-…`, the first segment of the canonical 8-4-4-4-12
+   used widely in docs and skill files (e.g. `1a2b3c4d` for
+   `1a2b3c4d-…`, the first segment of the canonical 8-4-4-4-12
    hyphenated layout). Resolution is `O(1)` against the server's
    name index when the entry is cached. **On a cache miss,
    `resolve_node_ref` walks the workspace synchronously** with the

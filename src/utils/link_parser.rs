@@ -231,24 +231,24 @@ mod tests {
     #[test]
     fn bare_12_char_hash_passes_through() {
         assert_eq!(
-            extract_workflowy_short_hash("c4ae1944b67e"),
-            Some("c4ae1944b67e".to_string()),
+            extract_workflowy_short_hash("5e6f70819a0b"),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn uppercase_bare_hash_normalises_to_lowercase() {
         assert_eq!(
-            extract_workflowy_short_hash("C4AE1944B67E"),
-            Some("c4ae1944b67e".to_string()),
+            extract_workflowy_short_hash("5E6F70819A0B"),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn bare_8_char_doc_form_prefix_passes_through() {
         assert_eq!(
-            extract_workflowy_short_hash("c4ae1944"),
-            Some("c4ae1944".to_string()),
+            extract_workflowy_short_hash("5e6f7081"),
+            Some("5e6f7081".to_string()),
         );
     }
 
@@ -271,16 +271,16 @@ mod tests {
     #[test]
     fn url_fragment_form_extracts_trailing_hash() {
         assert_eq!(
-            extract_workflowy_short_hash("https://workflowy.com/#/c4ae1944b67e"),
-            Some("c4ae1944b67e".to_string()),
+            extract_workflowy_short_hash("https://workflowy.com/#/5e6f70819a0b"),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn url_fragment_with_trailing_query_extracts_fragment_only() {
         assert_eq!(
-            extract_workflowy_short_hash("https://workflowy.com/#/c4ae1944b67e?someKey=val"),
-            Some("c4ae1944b67e".to_string()),
+            extract_workflowy_short_hash("https://workflowy.com/#/5e6f70819a0b?someKey=val"),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
@@ -292,46 +292,46 @@ mod tests {
     /// the focusedItem value and ignores everything else.
     #[test]
     fn focused_item_query_param_wins_over_fragment() {
-        let url = "https://workflowy.com/#/aaaaaaaaaaaa?focusedItem=c4ae1944b67e";
+        let url = "https://workflowy.com/#/aaaaaaaaaaaa?focusedItem=5e6f70819a0b";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn focused_item_query_param_alone_resolves() {
-        let url = "https://workflowy.com/?focusedItem=c4ae1944b67e";
+        let url = "https://workflowy.com/?focusedItem=5e6f70819a0b";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn focused_item_query_with_extra_params_resolves() {
-        let url = "https://workflowy.com/#/parent?other=foo&focusedItem=c4ae1944b67e&trailing=bar";
+        let url = "https://workflowy.com/#/parent?other=foo&focusedItem=5e6f70819a0b&trailing=bar";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn shared_url_with_slug_extracts_trailing_segment() {
-        let url = "https://workflowy.com/s/project-plan/c4ae1944b67e";
+        let url = "https://workflowy.com/s/project-plan/5e6f70819a0b";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
     #[test]
     fn shared_url_with_slug_and_trailing_query_resolves() {
-        let url = "https://workflowy.com/s/project-plan/c4ae1944b67e?token=xyz";
+        let url = "https://workflowy.com/s/project-plan/5e6f70819a0b?token=xyz";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
@@ -347,8 +347,8 @@ mod tests {
     #[test]
     fn whitespace_around_input_trims() {
         assert_eq!(
-            extract_workflowy_short_hash("  c4ae1944b67e  \n"),
-            Some("c4ae1944b67e".to_string()),
+            extract_workflowy_short_hash("  5e6f70819a0b  \n"),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
@@ -376,10 +376,10 @@ mod tests {
     /// long string and pretend it's a hash.
     #[test]
     fn extra_hex_in_query_does_not_pollute_result() {
-        let url = "https://workflowy.com/#/c4ae1944b67e?token=deadbeef1234";
+        let url = "https://workflowy.com/#/5e6f70819a0b?token=deadbeef1234";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 
@@ -397,10 +397,10 @@ mod tests {
     /// resolve.
     #[test]
     fn focused_item_query_key_case_insensitive() {
-        let url = "https://workflowy.com/#/parent?focuseditem=c4ae1944b67e";
+        let url = "https://workflowy.com/#/parent?focuseditem=5e6f70819a0b";
         assert_eq!(
             extract_workflowy_short_hash(url),
-            Some("c4ae1944b67e".to_string()),
+            Some("5e6f70819a0b".to_string()),
         );
     }
 }
