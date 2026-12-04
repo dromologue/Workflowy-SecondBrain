@@ -84,7 +84,7 @@ Tools, modules, and call sites that are doing the same kind of thing must look t
 - Every cancellation-aware operation observes the same `CancelRegistry`. New operations that take time must thread a `CancelGuard`; they do not invent their own cancellation primitive.
 - Every truncated subtree fetch surfaces the same `truncated` + `truncation_reason` + `truncated_at_node_id` triple. New tools that surface truncation reuse the helper, they don't roll their own banner.
 - Every non-trivial error goes through `tool_error(operation, node_id, err)`. New error sites do not return bare `McpError` strings.
-- **Every non-diagnostic MCP tool has a matching `wflow-do` CLI subcommand** routed through the same `WorkflowyClient`. The `wflow` skill's failure protocol falls back to the CLI whenever the MCP transport drops; if the CLI is missing a command the skill expects, the fallback path silently degrades and the user is forced to hand-edit in the Workflowy UI. New MCP tools must land with their CLI subcommand in the same commit. Pinned by `cli_covers_every_non_diagnostic_mcp_tool` in `src/bin/wflow_do.rs` — the test enumerates the (mcp-tool → cli-subcommand) pairs and fails the build if any tool ships without its CLI counterpart. `convert_markdown` (pure local transform, no API call) is the only intentional exclusion; `create_mirror` was a stub through 2026-05-04 but has shipped a real `create-mirror` CLI subcommand since the failure-report follow-up replaced it — it is a covered pair (`("create_mirror", "create-mirror")`), not an exclusion. `cancel_all` and `get_recent_tool_calls` ship as no-op CLI surfaces because the op log is in-process to the running MCP server. The non-diagnostic tool set is single-sourced as `defaults::NON_DIAGNOSTIC_MCP_TOOLS`; the CLI parity test asserts every entry (bar `convert_markdown`) has a pair, so the catalogue and the pair list cannot drift.
+- **Every non-diagnostic MCP tool has a matching `wflow-do` CLI subcommand** routed through the same `WorkflowyClient`. The `wflow` skill's failure protocol falls back to the CLI whenever the MCP transport drops; if the CLI is missing a command the skill expects, the fallback path silently degrades and the user is forced to hand-edit in the Workflowy UI. New MCP tools must land with their CLI subcommand in the same commit. Pinned by `cli_covers_every_non_diagnostic_mcp_tool` in `src/bin/wflow_do.rs` — the test enumerates the (mcp-tool → cli-subcommand) pairs and fails the build if any tool ships without its CLI counterpart. There are no exclusions since `convert_markdown` was retired in 3.0 (the API parses markdown in `name` on every write, so the tool converted what the wire already converts); `create_mirror` was a stub through 2026-05-04 but has shipped a real `create-mirror` CLI subcommand since the failure-report follow-up replaced it — it is a covered pair (`("create_mirror", "create-mirror")`), not an exclusion. `cancel_all` and `get_recent_tool_calls` ship as no-op CLI surfaces because the op log is in-process to the running MCP server. The non-diagnostic tool set is single-sourced as `defaults::NON_DIAGNOSTIC_MCP_TOOLS`; the CLI parity test asserts every entry has a pair, so the catalogue and the pair list cannot drift.
 - **The public wflow skill template's `allowed-tools` frontmatter covers every non-diagnostic MCP tool.** The skill can only call tools its `allowed-tools` lists (the claude.ai upload enforces this), so a new MCP tool that ships without being added to the frontmatter is silently uncallable from the skill. Pinned by `skill_allowed_tools_covers_every_non_diagnostic_mcp_tool` in `tests/skill_allowed_tools.rs`, which parses `templates/skills/wflow/SKILL.md` frontmatter and asserts a `mcp__workflowy__<tool>` entry for each `defaults::NON_DIAGNOSTIC_MCP_TOOLS` member. Scope: only the in-repo public template is pinnable; the personal skill copy (outside the repo) is the user's to keep in sync.
 - **Every parameter-bearing tool publishes a non-empty `properties` schema.** The `rmcp-macros 2.2` `#[tool]` proc macro auto-discovers the parameter type by matching the literal identifier `Parameters` on the last path segment of the function-arg type. The codebase's wrapper struct is therefore named `Parameters<T>` (not `TracedParams` or any synonym) — renaming it away from `Parameters` would re-introduce the 2026-05-03 silent-empty-schema failure where the cowork client validated against `{"properties": {}, "type": "object"}` and stripped every argument before they reached the server. Pinned by `parameter_bearing_tools_publish_non_empty_input_schema_properties` in `src/server.rs::tests`, which iterates every registered tool and asserts a non-empty `properties` block plus a non-empty `required` block on representative parameter-bearing tools. Same discipline as the wire-mapping rule: the schema is the contract with the client; if the contract is wrong, the call silently misroutes.
 - **Every walk-shaped tool emits the same JSON-truncation envelope.** When a walk truncates (timeout, node-cap, or cancel), the JSON response includes the same four fields next to its `"truncation_limit"`: `truncated: bool`, `truncation_limit: usize`, `truncation_reason: "timeout"|"node_limit"|"cancelled"|null`, `truncation_recovery_hint: string` (the empty string when not truncated; otherwise [`TRUNCATION_RECOVERY_HINT`] naming `build_name_index` + `use_index` as the bypass). Pre-2026-05-03 the JSON tools emitted `truncation_limit` only — no reason, no hint — so a JSON caller hitting the 20 s walk budget on a big subtree had no actionable information. The fields are inlined at every site rather than spread from a helper so the audit is grep-able and the existing `json!({...})` literals stay readable. Pinned by `every_walk_tool_emits_full_truncation_envelope_in_json` in `src/server.rs::tests`, which scans the source and rejects any `"truncation_limit":` site whose surrounding json! block is missing the companion fields. Adding a new walk-shaped tool that emits a truncation field without the envelope companions fails the build.
@@ -388,19 +388,30 @@ the structural rules for contributors are:
   `WORKFLOWY_INDEX_EXCLUDE_SUBTREES` filter still applies at the
   `snapshot()` save boundary, so ingesting the whole tree in memory and
   saving yields a disk index that omits excluded subtrees. Export is a
-  batch/offline primitive (~80 MB payload, ~65 s upstream floor), CLI-only
-  by design — never an MCP tool. Pinned by
+  batch/offline primitive (~80 MB payload, ~65 s upstream floor). The
+  export never reaches an MCP payload whole; its one MCP consumer is
+  `created_since` (3.0), which folds it to the arrivals in a window
+  before anything is returned. Pinned by
   `reindex_full_export_uses_export_all_not_the_walk` and the
   `export_and_native_mirror` client tests.
-- **Native mirrors are beta-only and CLI-gated** (`C-server-024`):
-  `create_native_mirror`/`delete_native_mirror` target the beta host via
-  `beta_base()` and are exposed only through `wflow-do native-mirror-create`,
-  never the production-facing MCP `create_mirror` tool. On the production
-  account a native mirror renders as an empty node with no linkage, so the
-  convention-based `mirror_of:` note discipline (which `audit_mirrors`
-  tracks) stays the default. The two mechanisms are distinct and must not
-  be conflated. Shared logic lives once on `WorkflowyClient`; the CLI is a
-  thin facade. Pinned by the `export_and_native_mirror` client tests.
+- **Native mirrors are production, and the default** (`C-server-024`,
+  revised 3.0). Until 2026-12-04 they were beta-only: on a production
+  account a beta-made mirror rendered as an empty node, so they were
+  gated behind `wflow-do native-mirror-create` against the beta host.
+  Measured on 2026-12-04 they work on production (`POST /nodes/{id}/mirror`
+  returns `{item_id, origin_id}`, reads carry `data.mirror`, an edit
+  through a mirror changes the origin, `DELETE /nodes/{id}/mirror` leaves
+  the origin). The beta host is gone from the client
+  (`no_request_targets_a_beta_host`); `create_native_mirror` and
+  `delete_native_mirror` go through the ordinary request funnel. MCP
+  `create_mirror` is native by default, with `native=false` keeping the
+  `mirror_of:` convention, and `remove_mirror` is new;
+  `native-mirror-create` survives as a deprecated CLI alias. The two
+  mechanisms stay distinct: `audit_mirrors` classifies convention
+  mirrors and only counts native ones (`audit::count_native_mirrors`),
+  because a native mirror is one node and none of BROKEN, DRIFTED, ORPHAN
+  or LONELY can be true of it. Per-pillar tag divergence, which the
+  convention permits, is the one thing a native mirror cannot carry.
 - **Deliberately rejected:** serving `bulk_tag`'s pre-read from the name
   index. The fetched name is the *base for the mutation* — a stale
   index name would clobber a rename, and a stale already-tagged name
@@ -444,7 +455,13 @@ the structural rules for contributors are:
   Today: `compute_overdue`, `compute_upcoming`,
   `compute_recent_changes`, `filter_todos`, `compute_project_summary`
   (→ `ProjectSummary` / `ProjectSummaryStats` / `ProjectSummaryRoot`),
-  `compute_daily_review` (→ `DailyReview` / `DailyReviewSummary`).
+  `compute_daily_review` (→ `DailyReview` / `DailyReviewSummary`),
+  `compute_since`, and (3.0) `compute_created_since` (→ `CreatedSince` /
+  `CreatedSinceRoot` / `CreatedEntry`) with its window rule
+  `created_since_window`. **Every timestamp these read is unix SECONDS**,
+  the API's unit (measured 2026-12-04); a caller passing milliseconds put
+  every cutoff three orders of magnitude above every node, and the tools
+  answered "nothing" without erroring.
   Pre-2026-05-03 each surface implemented these independently; the
   CLI parity build-time test catches surface drift but not semantic
   divergence between two parallel implementations. Routing both
@@ -770,6 +787,25 @@ those had silently drifted. The pass closed them:
 - **Shared constants** (`defaults.rs`): `READ_BATCH_VALID_OPS`,
   `BULK_UPDATE_VALID_OPS`, `SECONDS_PER_DAY`, `DEFAULT_REVIEW_ROOT` —
   previously hand-written inline in both binaries.
+
+_3.0 batch (2026-12-04, production API re-measured):_
+
+- **Placement**: `insert_line_position`, and `insert_content_via_indented` /
+  `smart_insert_under_target` taking a group `Position`; deep copies place
+  the root at the top and descendants at the bottom; `reorder_nodes_via_position`
+  moves each node to the top in reverse; a transaction move records the
+  node's prior index so rollback restores it.
+- **Native mirrors**: `validate_native_mirror` (refuses a root or
+  target-key parent, an index position and a pillar, before any request),
+  `create_mirror_native`, `create_mirror_native_dry_run`.
+- **`created_since_via_export`** (→ `CreatedSinceReport`): one export, the
+  exclusion set applied when configured through
+  `name_index::excluded_from_tree` (the same walk the persisted index
+  uses), then `compute_created_since`.
+- **Failure classification on batch outcomes**: `failure_class` gives a
+  rolled-back transaction, each failed rollback step and each
+  `BulkOpFailure` the same `proximate_cause` / `retryable` / `hint` the MCP
+  error envelope carries.
 
 The pass deliberately did NOT touch three flagged items, on Principle-7
 grounds (the simplest design that satisfies the contract): the CLI's

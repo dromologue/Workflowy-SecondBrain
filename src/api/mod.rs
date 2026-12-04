@@ -1,4 +1,4 @@
 //! API module exports
 pub mod client;
 
-pub use client::{BatchCreateOp, FetchControls, SubtreeFetch, TruncationReason, WorkflowyClient};
+pub use client::{BatchCreateOp, CreateNodeOpts, FetchControls, SubtreeFetch, TruncationReason, WorkflowyClient};

@@ -45,12 +45,23 @@ pub fn build_node_map(nodes: &[WorkflowyNode]) -> HashMap<&str, &WorkflowyNode> 
     nodes.iter().map(|n| (n.id.as_str(), n)).collect()
 }
 
+/// Truncate a path segment on a CHARACTER boundary, never a byte one.
+///
+/// `&s[..n]` panics when `n` lands inside a multi-byte character, and
+/// Workflowy names carry en dashes, em dashes, curly quotes and emoji as a
+/// matter of course. The twin connector found it on 2026-08-30 when a node
+/// named "Journal distillation — week of 24–28 Aug 2026: …" put an en dash
+/// across the cut and the process aborted. Every path-building tool shares
+/// this helper, so the panic was reachable from all of them.
 fn truncate_segment(s: &str) -> String {
     if s.len() <= MAX_SEGMENT_LEN {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..MAX_SEGMENT_LEN - 3])
+        return s.to_string();
     }
+    let mut end = (MAX_SEGMENT_LEN - 3).min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
 }
 
 #[cfg(test)]
@@ -101,6 +112,29 @@ mod tests {
         let path = build_node_path("a", &nodes);
         assert!(path.len() <= MAX_SEGMENT_LEN);
         assert!(path.ends_with("..."));
+    }
+
+    /// A multi-byte character straddling the cut used to abort the process.
+    /// Both shapes are exercised: an en dash and an emoji with a variation
+    /// selector, each positioned so the byte cut falls inside it.
+    #[test]
+    fn truncate_segment_never_splits_a_character() {
+        let keep = MAX_SEGMENT_LEN - 3;
+        // En dash (3 bytes) starting one byte before the cut.
+        let dash = format!("{}\u{2013}{}", "x".repeat(keep - 1), "tail".repeat(10));
+        assert!(!dash.is_char_boundary(keep), "fixture must straddle the cut");
+        let out = truncate_segment(&dash);
+        assert!(out.ends_with("..."));
+        assert!(out.len() <= MAX_SEGMENT_LEN);
+        // Emoji (4 bytes) plus variation selector straddling the cut.
+        let emoji = format!("{}\u{1F5C2}\u{FE0F}{}", "y".repeat(keep - 2), "tail".repeat(10));
+        assert!(!emoji.is_char_boundary(keep), "fixture must straddle the cut");
+        let out = truncate_segment(&emoji);
+        assert!(out.ends_with("..."));
+        // And through the public path builder, which is how callers reach it.
+        let real = "Journal distillation \u{2014} week of 24\u{2013}28 Aug 2026: a long name";
+        let nodes = vec![make_node("a", real, None)];
+        assert!(build_node_path("a", &nodes).ends_with("..."));
     }
 
     #[test]

@@ -165,6 +165,17 @@ impl NodeCache {
         self.listings.write().remove(parent_key);
     }
 
+    /// Drop every cached children listing, keeping the node entries. For a
+    /// write whose parent is a Workflowy target key (`today`, `inbox`): the
+    /// listing it changes is keyed by the real node id the API resolved the
+    /// key to, which the write response does not name, so the only correct
+    /// invalidation is all of them. Target-key writes are rare; a cold
+    /// listing cache costs one read each.
+    pub fn clear_listings(&self) {
+        self.listings.write().clear();
+        self.member_of.write().clear();
+    }
+
     /// Drop whichever cached listing displays `id` as a child. Used when a
     /// node is edited/completed/deleted/moved and the caller doesn't know
     /// its parent — the listing showing the old state must go.

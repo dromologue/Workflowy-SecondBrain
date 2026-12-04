@@ -70,8 +70,8 @@ pub const MAX_CONTENT_LENGTH: usize = 500_000;
 /// "split into ≤80-line batches" error.
 pub const MAX_INSERT_CONTENT_LINES: usize = 80;
 /// Maximum number of node IDs accepted in a single `reorder_nodes`
-/// call. Each id costs one `move_node` POST (the priority-rebalance
-/// trick is documented in `crate::workflows::reorder_nodes_via_priority`).
+/// call. Each id costs one `move_node` POST (the reverse-order move to
+/// `top` is documented in `crate::workflows::reorder_nodes_via_position`).
 /// 200 keeps the call comfortably inside the bulk-tool budget on a
 /// healthy upstream (each move ~150–300 ms) while bounding the worst
 /// case. Above the cap callers chunk the desired order — the trailing
@@ -264,6 +264,47 @@ pub fn is_valid_layout_mode(mode: &str) -> bool {
     LAYOUT_MODES.contains(&mode)
 }
 
+/// Workflowy's system target keys, which the API accepts in place of a node
+/// id and resolves itself: the inbox, the calendar, and the date nodes for
+/// today, tomorrow and next week. Custom shortcut keys are user-defined and
+/// cannot be recognised statically; `list_targets` (`GET /targets`) names
+/// them.
+pub const SYSTEM_TARGET_KEYS: &[&str] = &["inbox", "today", "tomorrow", "next_week", "calendar"];
+
+/// True when `s` is a Workflowy target key rather than a node id: one of
+/// [`SYSTEM_TARGET_KEYS`], or a calendar literal `YYYY`, `YYYY-MM` or
+/// `YYYY-MM-DD` (month 01–12, day 01–31; the API judges whether the date
+/// exists). No node id can match: ids are 36-char UUIDs or 8/12-char hex.
+///
+/// Used in exactly two kinds of place: where a PARENT is expected, and on
+/// read-only lookups. Never on a destructive target (the node to delete,
+/// complete, edit, move or un-mirror): there a placeholder that the API
+/// would resolve to a real node is the failure the id validator exists to
+/// catch, and `today` resolving to today's journal would make a slip
+/// irreversible. Pinned by `destructive_targets_never_accept_target_keys`.
+pub fn is_workflowy_target_key(s: &str) -> bool {
+    if SYSTEM_TARGET_KEYS.contains(&s) {
+        return true;
+    }
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    let two = |r: std::ops::Range<usize>, max: u32| {
+        digits(r.clone())
+            && std::str::from_utf8(&b[r])
+                .ok()
+                .and_then(|t| t.parse::<u32>().ok())
+                .is_some_and(|v| (1..=max).contains(&v))
+    };
+    match b.len() {
+        4 => digits(0..4),
+        7 => digits(0..4) && b[4] == b'-' && two(5..7, 12),
+        10 => {
+            digits(0..4) && b[4] == b'-' && two(5..7, 12) && b[7] == b'-' && two(8..10, 31)
+        }
+        _ => false,
+    }
+}
+
 /// Environment variable that sets the on-disk path for the persistent
 /// name index. Unset or empty disables persistence — the index then
 /// lives only in memory for the lifetime of the process.
@@ -435,7 +476,10 @@ pub const NON_DIAGNOSTIC_MCP_TOOLS: &[&str] = &[
     "audit_mirrors",
     "create_mirror",
     "review",
-    "convert_markdown",
+    // 3.0 (2026-12-04)
+    "list_targets",
+    "remove_mirror",
+    "created_since",
 ];
 
 /// TTL for `create_node` idempotency-key entries (10 min). The window must
@@ -489,6 +533,10 @@ pub fn default_review_root() -> Option<String> {
 /// almost certainly a typo. Since a silently-ignored exclusion token is a
 /// privacy leak rather than a cosmetic bug, such tokens are dropped with a
 /// warning rather than passed through as a never-matching filter.
+/// Entries `created_since` lists per root when the caller sets no limit.
+/// `added_count` still reports the full number.
+pub const CREATED_SINCE_DEFAULT_LIMIT: usize = 200;
+
 pub fn index_excluded_subtrees() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -597,6 +645,31 @@ fn is_short_hash(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_key_predicate_accepts_system_keys_and_calendar_literals_only() {
+        for k in SYSTEM_TARGET_KEYS {
+            assert!(is_workflowy_target_key(k), "{k}");
+        }
+        for k in ["2026", "2026-12", "2026-12-04", "2026-01-31"] {
+            assert!(is_workflowy_target_key(k), "{k}");
+        }
+        for k in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "ea6733a63171",
+            "ea6733a6",
+            "Inbox",
+            "TODAY",
+            "2026-13",
+            "2026-00-10",
+            "2026-12-32",
+            "2026-9-14",
+            "2026/09/14",
+            "",
+        ] {
+            assert!(!is_workflowy_target_key(k), "{k} must not read as a target key");
+        }
+    }
 
     #[test]
     #[allow(clippy::assertions_on_constants)]

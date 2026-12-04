@@ -48,7 +48,7 @@
 //!
 //! 1. **Mutating orchestrations** (`create_mirror_via_convention`,
 //!    `insert_content_via_indented`, `run_transaction`, `apply_bulk_op`,
-//!    `reorder_nodes_via_priority`, `smart_insert_under_target`) return
+//!    `reorder_nodes_via_position`, `smart_insert_under_target`) return
 //!    `Ok((TypedResult, MutationFootprint))` — the footprint declares which
 //!    node IDs need cache + name-index invalidation; the MCP wrapper applies
 //!    it, the CLI discards it.
@@ -74,7 +74,7 @@ use crate::api::{TruncationReason, WorkflowyClient};
 use crate::audit::extract_marker;
 use crate::defaults;
 use crate::error::{Result, WorkflowyError};
-use crate::types::WorkflowyNode;
+use crate::types::{Position, WorkflowyNode};
 use crate::utils::cancel::CancelGuard;
 use crate::utils::truncation_envelope::with_truncation_envelope_and_hint;
 
@@ -189,6 +189,10 @@ impl MutationFootprint {
         description: Option<String>,
         parent_id: Option<String>,
     ) {
+        // A target key (`today`) is where the caller pointed, not a node
+        // id: recording it would put a dangling link in the index's parent
+        // chain. The real parent is unknown until a read, so leave it out.
+        let parent_id = parent_id.filter(|p| !crate::defaults::is_workflowy_target_key(p));
         self.created_nodes.push(WorkflowyNode {
             id: id.into(),
             name: name.into(),
@@ -230,6 +234,10 @@ impl MutationFootprint {
 pub fn scope_resolved_label(resolved: Option<&str>) -> String {
     match resolved {
         None => "workspace_root".to_string(),
+        // A Workflowy target key the API resolves itself (`today`,
+        // `inbox`, `2026-12-04`): named as such so an audit does not read
+        // it as a node id.
+        Some(key) if crate::defaults::is_workflowy_target_key(key) => format!("target:{}", key),
         Some(uuid) => format!("scoped:{}", uuid),
     }
 }
@@ -320,6 +328,197 @@ pub async fn walk_parent_chain(
     // Reverse so index 0 is root, last is the requested node.
     segments.reverse();
     Ok(ParentChain { segments, truncated: hit_depth_cap })
+}
+
+// ---------------------------------------------------------------------
+// create_mirror (native)
+// ---------------------------------------------------------------------
+
+/// Outcome of [`create_mirror_native`]: the new mirror and the origin the
+/// API reports it shows. Both surfaces project it into their own output.
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeMirrorResult {
+    pub mirror_id: String,
+    pub origin_id: String,
+    pub canonical_id: String,
+    pub target_parent_id: String,
+    pub position: Position,
+}
+
+/// Read-only preview of [`create_mirror_native`]: the request after
+/// validation, and the name the mirror will show (the origin's).
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeMirrorPreview {
+    pub canonical_id: String,
+    pub target_parent_id: String,
+    pub position: Position,
+    pub mirror_name: String,
+}
+
+/// Check a native-mirror request before anything is read or written, and
+/// return the parent and the placement to send. Each refusal names the
+/// way forward:
+///
+/// - the API takes a full node id as a mirror's parent: no workspace root
+///   and no target key;
+/// - a mirror under its own origin is refused, as for convention mirrors;
+/// - `position` is `top` or `bottom` (the endpoint takes no index), and
+///   defaults to `top`, where a create with no placement lands;
+/// - `pillar` annotates a canonical for the note convention and means
+///   nothing for a native mirror, so supplying it is refused rather than
+///   silently dropped.
+pub fn validate_native_mirror(
+    canonical_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+) -> Result<(String, Position)> {
+    let invalid = |reason: &str| WorkflowyError::InvalidInput { reason: reason.to_string() };
+    let parent = match target_parent_id {
+        None => {
+            return Err(invalid(
+                "a native mirror needs a real target_parent_id: the API takes a full node id, \
+                 not the workspace root. Pass native=false for a convention mirror at the root",
+            ))
+        }
+        Some(p) if crate::defaults::is_workflowy_target_key(p) => {
+            return Err(invalid(
+                "a native mirror's target_parent_id must be a node id: the mirror endpoint \
+                 does not resolve target keys. Read the target's node id first (get_node)",
+            ))
+        }
+        Some(p) => p,
+    };
+    refuse_self_mirror(canonical_id, Some(parent))?;
+    let position = position.unwrap_or(Position::Top);
+    if !position.is_edge() {
+        return Err(invalid(
+            "a native mirror's position is \"top\" or \"bottom\": the mirror endpoint takes no index. \
+             Create it at an edge, then move_node it to the index",
+        ));
+    }
+    if normalise_pillar(pillar).is_some() {
+        return Err(invalid(
+            "pillar writes a canonical_of: marker for a convention mirror and has no meaning \
+             for a native one. Drop pillar, or pass native=false",
+        ));
+    }
+    Ok((parent.to_string(), position))
+}
+
+/// Preview a native mirror without writing: validates the request and reads
+/// the origin, so a missing node fails here rather than on the write.
+pub async fn create_mirror_native_dry_run(
+    client: &WorkflowyClient,
+    canonical_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+) -> Result<NativeMirrorPreview> {
+    let (parent, position) = validate_native_mirror(canonical_id, target_parent_id, position, pillar)?;
+    let canonical = client.get_node(canonical_id).await?;
+    Ok(NativeMirrorPreview {
+        canonical_id: canonical_id.to_string(),
+        target_parent_id: parent,
+        position,
+        mirror_name: canonical.name,
+    })
+}
+
+/// Create a NATIVE mirror of `canonical_id` under `target_parent_id`
+/// (`POST /nodes/{id}/mirror`): one node shown in two places, so it cannot
+/// drift, and nothing is written to either node's note. The default for
+/// `create_mirror` since 3.0; the note convention remains as
+/// [`create_mirror_via_convention`] (`native=false`).
+///
+/// The footprint invalidates the origin (its `data.mirror.mirror_ids`
+/// changed) and the parent's listing. The MCP handler also invalidates
+/// both BEFORE calling, so a timeout cannot strand a stale listing.
+pub async fn create_mirror_native(
+    client: &WorkflowyClient,
+    canonical_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+    _ctx: &WorkflowContext<'_>,
+) -> Result<(NativeMirrorResult, MutationFootprint)> {
+    let (parent, position) = validate_native_mirror(canonical_id, target_parent_id, position, pillar)?;
+    let mut footprint = MutationFootprint::new();
+    footprint.invalidate_node(canonical_id);
+    footprint.invalidate_cache_only(parent.clone());
+    let resp = client
+        .create_native_mirror(canonical_id, &parent, Some(position))
+        .await?;
+    footprint.invalidate_cache_only(resp.item_id.clone());
+    Ok((
+        NativeMirrorResult {
+            mirror_id: resp.item_id,
+            origin_id: resp.origin_id,
+            canonical_id: canonical_id.to_string(),
+            target_parent_id: parent,
+            position,
+        },
+        footprint,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// created_since (3.0)
+// ---------------------------------------------------------------------
+
+/// `created_since` as both surfaces report it: the aggregation plus what
+/// the exclusion set withheld, so a reader can tell a filtered answer from
+/// a complete one.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedSinceReport {
+    #[serde(flatten)]
+    pub result: crate::utils::aggregation::CreatedSince,
+    /// Exclusion tokens in force (`WORKFLOWY_INDEX_EXCLUDE_SUBTREES` and its
+    /// file). Zero means nothing was withheld.
+    pub exclusions_configured: usize,
+    /// Nodes the exclusion set withheld from the answer.
+    pub withheld: usize,
+    /// Always `"nodes-export"`: one bulk read of the whole tree.
+    pub source: &'static str,
+}
+
+/// Read the whole tree with one `GET /nodes-export`, withhold the excluded
+/// subtrees when an exclusion set is configured, and report what was
+/// CREATED in the window under each root. Shared by the MCP `created_since`
+/// tool and `wflow-do created-since`.
+///
+/// One export rather than a walk because a walk's budget stops quietly on a
+/// large subtree. The cost is the endpoint's throttle: Workflowy allows
+/// about one export a minute (`EXPORT_MIN_INTERVAL_MS`), and a second call
+/// inside that floor comes back 429 with a `retry_after`, so this is a
+/// once-per-session read.
+///
+/// An empty exclusion set is not refused. This repository's server runs on
+/// the caller's own machine, where the whole tree is already the caller's;
+/// a deployment that replicates its answers off the machine configures the
+/// set, and then it binds here as it binds on the persisted index.
+pub async fn created_since_via_export(
+    client: &WorkflowyClient,
+    roots: &[String],
+    since_secs: i64,
+    until_secs: Option<i64>,
+    limit: usize,
+) -> Result<CreatedSinceReport> {
+    let tokens = crate::defaults::index_excluded_subtrees();
+    let all = client.export_all().await?;
+    let drop = crate::utils::name_index::excluded_from_tree(&all, &tokens);
+    let kept: Vec<WorkflowyNode> = if drop.is_empty() {
+        all
+    } else {
+        all.into_iter().filter(|n| !drop.contains(&n.id)).collect()
+    };
+    let result = crate::utils::aggregation::compute_created_since(&kept, roots, since_secs, until_secs, limit);
+    Ok(CreatedSinceReport {
+        result,
+        exclusions_configured: tokens.len(),
+        withheld: drop.len(),
+        source: "nodes-export",
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -441,7 +640,7 @@ pub async fn create_mirror_via_convention(
     client: &WorkflowyClient,
     canonical_id: &str,
     target_parent_id: Option<&str>,
-    priority: Option<i32>,
+    position: Option<Position>,
     pillar: Option<&str>,
     _ctx: &WorkflowContext<'_>,
 ) -> Result<(CreateMirrorResult, MutationFootprint)> {
@@ -464,7 +663,7 @@ pub async fn create_mirror_via_convention(
             &canonical.name,
             Some(&mirror_note),
             target_parent_id,
-            priority,
+            position,
         )
         .await?;
     footprint.invalidate_node(canonical_id);
@@ -625,6 +824,26 @@ pub fn parse_indented_content(content: &str) -> Vec<ParsedLine> {
         .collect()
 }
 
+/// Where the `k`-th top-level line of an insert goes, given the caller's
+/// `placement` for the group. Nested lines always go to `Bottom` under the
+/// parent this insert just created, which is input order.
+///
+/// - `Bottom` → every top-level line appended: input order, after any
+///   existing children. Resuming a partial insert under the same parent
+///   with `Bottom` continues the sequence.
+/// - `Top` → indices 0, 1, 2, …: the group at the head, in input order.
+///   (Sending `top` for each line would reverse it: each new line would
+///   land above the previous one.)
+/// - `Index(n)` → indices n, n+1, …: the group starting at index `n`.
+pub fn insert_line_position(placement: Position, k: usize) -> Position {
+    let k = u32::try_from(k).unwrap_or(u32::MAX);
+    match placement {
+        Position::Bottom => Position::Bottom,
+        Position::Top => Position::Index(k),
+        Position::Index(n) => Position::Index(n.saturating_add(k)),
+    }
+}
+
 /// Insert a parsed indented payload under `parent_id` (or workspace
 /// root when `None`).
 ///
@@ -640,12 +859,19 @@ pub fn parse_indented_content(content: &str) -> Vec<ParsedLine> {
 ///   either fires between lines, the workflow returns
 ///   `Complete::Partial { reason, ... }` with the resume cursor.
 /// - Per-line creates also pass `ctx.cancel` / `ctx.deadline` into
-///   `create_node_cancellable`, so an in-flight HTTP send is racing
-///   the same signals.
+///   `create_node_with`, so an in-flight HTTP send is racing the same
+///   signals.
+/// - Every line is created with an EXPLICIT `position`, so the page lands
+///   in input order (see [`insert_line_position`]). `placement` decides
+///   where the top-level group goes: `Bottom` (the default on both
+///   surfaces) appends after the parent's existing children, so a chunked
+///   or resumed insert continues where the last one stopped; `Top` puts
+///   the group at the head, in order; `Index(n)` starts it at index `n`.
 pub async fn insert_content_via_indented(
     client: &WorkflowyClient,
     parent_id: Option<&str>,
     parsed: Vec<ParsedLine>,
+    placement: Position,
     ctx: &WorkflowContext<'_>,
 ) -> Result<(InsertContentOutcome, MutationFootprint)> {
     let mut footprint = MutationFootprint::new();
@@ -689,8 +915,11 @@ pub async fn insert_content_via_indented(
     // Set only when bailout_reason == Error; carries the underlying failure
     // so the MCP surface can classify its proximate cause.
     let mut bailout_error: Option<String> = None;
+    // How many lines have been placed directly under the base parent so
+    // far; the k-th such line goes to `insert_line_position(placement, k)`.
+    let mut top_level_placed: usize = 0;
 
-    for (idx, line) in parsed.iter().enumerate() {
+    for line in parsed.iter() {
         // Pre-line cancel + deadline checks. A guard taken before the
         // rate limiter avoids burning a token on a doomed call.
         if ctx.is_cancelled() {
@@ -707,29 +936,28 @@ pub async fn insert_content_via_indented(
         let indent = line.indent.min(parent_stack.len().saturating_sub(1));
         let line_parent: Option<String> = parent_stack[indent].clone();
 
-        // Assign an explicit, monotonically-increasing priority per line in
-        // input order. WHY (2026-07-12 field report, issue 2a): pre-fix every
-        // create passed `priority=None`, so ordering was ceded entirely to
-        // Workflowy's placement of priority-less creates — which lands each new
-        // sibling at the head, reversing an ordered list. A strictly increasing
-        // priority maps input order onto ascending priority, and the read paths
-        // now sort ascending (see `WorkflowyClient::sort_children_by_priority`),
-        // so a page inserted top-to-bottom reads back top-to-bottom. Workflowy
-        // rescales priority server-side but preserves *relative* order (see the
-        // known-limitations note), so the absolute value is irrelevant — only
-        // the monotonic sequence matters. `idx` is bounded by
-        // `MAX_INSERT_CONTENT_LINES` (80) so it never approaches i32 range.
-        // This is best-effort: if the upstream declines to honour create-time
-        // priority, `reorder_nodes` remains the guaranteed ordering primitive.
-        let line_priority = Some(idx as i32);
+        // Explicit placement per line. WHY (measured 2026-12-04): a create
+        // with no position lands at the HEAD, so a top-to-bottom insert of
+        // A, B, C read back C, B, A; and the `priority = idx` this loop sent
+        // from 2026-07-12 was discarded by the API (it is not in the API
+        // reference), so it fixed nothing. `position` is honoured.
+        let is_top_level = indent == 0;
+        let line_position = if is_top_level {
+            insert_line_position(placement, top_level_placed)
+        } else {
+            Position::Bottom
+        };
+        let opts = crate::api::client::CreateNodeOpts {
+            position: Some(line_position),
+            layout_mode: None,
+        };
 
         match client
-            .create_node_cancellable(
+            .create_node_with(
                 &line.text,
                 None,
                 line_parent.as_deref(),
-                line_priority,
-                None,
+                &opts,
                 ctx.cancel,
                 ctx.deadline,
             )
@@ -737,6 +965,9 @@ pub async fn insert_content_via_indented(
         {
             Ok(created) => {
                 created_count += 1;
+                if is_top_level {
+                    top_level_placed += 1;
+                }
                 last_inserted_id = Some(created.id.clone());
                 footprint.record_created(
                     created.id.clone(),
@@ -883,7 +1114,10 @@ pub struct TxnOp {
     pub new_parent_id: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
-    pub priority: Option<i32>,
+    /// Sibling placement for `create` and `move`. The surfaces fold the
+    /// deprecated `priority` alias into this before building the op
+    /// ([`Position::resolve`]); no `priority` reaches the wire.
+    pub position: Option<Position>,
     /// Optional name-echo guard for `delete` ops. See
     /// [`destructive_echo_matches`] and the `delete_node` handler — when set,
     /// the delete step refuses unless the target's current name matches.
@@ -928,7 +1162,11 @@ pub enum TxnInverse {
     UnMove {
         node_id: String,
         prev_parent_id: Option<String>,
-        prev_priority: Option<i32>,
+        /// The node's index among its previous siblings, read before the
+        /// move, so rollback restores its place and not just its parent.
+        /// `None` when the pre-read failed; the move back then takes the
+        /// API's default placement.
+        prev_position: Option<Position>,
     },
     RestoreCompletion {
         node_id: String,
@@ -948,9 +1186,27 @@ pub enum TransactionOutcome {
     RolledBack {
         failed_at_index: usize,
         error: String,
+        /// The failed step's cause, classified as the MCP error envelope
+        /// classifies it (`utils::error_class`), so a caller can route on a
+        /// rolled-back transaction the way it routes on a failed tool call.
+        proximate_cause: &'static str,
+        retryable: bool,
+        /// Present when the cause has a specific recovery (`has_mirrors`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<&'static str>,
         applied_before_failure: Vec<serde_json::Value>,
         rollback: Vec<serde_json::Value>,
     },
+}
+
+/// Cause, retryability and (where one exists) the recovery hint for a
+/// failed write, as a transaction step, rollback step or bulk entry reports
+/// it. One classifier for all three, shared with the MCP error envelope.
+fn failure_class(err: &WorkflowyError) -> (&'static str, bool, Option<&'static str>) {
+    use crate::utils::error_class::{ProximateCause, HAS_MIRRORS_HINT};
+    let cause = ProximateCause::from_error_message(&err.to_string());
+    let hint = matches!(cause, ProximateCause::HasMirrors).then_some(HAS_MIRRORS_HINT);
+    (cause.as_str(), cause.is_retryable(), hint)
 }
 
 /// Apply a sequence of operations with best-effort atomicity. On the
@@ -1003,14 +1259,32 @@ pub async fn run_transaction(
                             rollback_log
                                 .push(json!({ "ok": true, "summary": summary }));
                         }
-                        Err(re) => rollback_log
-                            .push(json!({ "ok": false, "error": re.to_string() })),
+                        Err(re) => {
+                            // A rollback delete meets the same has-mirrors
+                            // refusal as a forward one if the created node
+                            // was mirrored meanwhile; say so, with the fix.
+                            let (cause, retryable, hint) = failure_class(&re);
+                            let mut entry = json!({
+                                "ok": false,
+                                "error": re.to_string(),
+                                "proximate_cause": cause,
+                                "retryable": retryable,
+                            });
+                            if let Some(h) = hint {
+                                entry["hint"] = json!(h);
+                            }
+                            rollback_log.push(entry);
+                        }
                     }
                 }
+                let (proximate_cause, retryable, hint) = failure_class(&err);
                 return Ok((
                     TransactionOutcome::RolledBack {
                         failed_at_index: idx,
                         error: err.to_string(),
+                        proximate_cause,
+                        retryable,
+                        hint,
                         applied_before_failure: applied_results,
                         rollback: rollback_log,
                     },
@@ -1051,7 +1325,7 @@ async fn apply_txn_step(
                     name,
                     op.description.as_deref(),
                     op.parent_id.as_deref(),
-                    op.priority,
+                    op.position,
                 )
                 .await?;
             if let Some(pid) = op.parent_id.as_deref() {
@@ -1136,8 +1410,20 @@ async fn apply_txn_step(
             })?;
             let prev = client.get_node(&node_id).await.ok();
             let prev_parent_id = prev.as_ref().and_then(|n| n.parent_id.clone());
-            let prev_priority = prev.as_ref().and_then(|n| n.priority).map(|p| p as i32);
-            client.move_node(&node_id, &new_parent, op.priority).await?;
+            // The node's index under its old parent, from the display-
+            // ordered listing. The raw `priority` value this used to keep
+            // cannot restore a place: the API discards `priority` on write.
+            let prev_position = match prev_parent_id.as_deref() {
+                Some(pid) => client
+                    .get_children(pid)
+                    .await
+                    .ok()
+                    .and_then(|kids| kids.iter().position(|k| k.id == node_id))
+                    .and_then(|i| u32::try_from(i).ok())
+                    .map(Position::Index),
+                None => None,
+            };
+            client.move_node(&node_id, &new_parent, op.position).await?;
             footprint.invalidate_cache_only(&new_parent);
             if let Some(pid) = &prev_parent_id {
                 footprint.invalidate_cache_only(pid);
@@ -1148,7 +1434,7 @@ async fn apply_txn_step(
             let inverse = TxnInverse::UnMove {
                 node_id,
                 prev_parent_id,
-                prev_priority,
+                prev_position,
             };
             Ok((summary, Some(inverse), footprint))
         }
@@ -1204,10 +1490,10 @@ async fn run_txn_inverse(
         TxnInverse::UnMove {
             node_id,
             prev_parent_id,
-            prev_priority,
+            prev_position,
         } => {
             if let Some(pid) = prev_parent_id {
-                client.move_node(&node_id, &pid, prev_priority).await?;
+                client.move_node(&node_id, &pid, prev_position).await?;
                 footprint.invalidate_cache_only(&node_id);
                 footprint.invalidate_cache_only(&pid);
                 Ok((
@@ -1302,6 +1588,22 @@ pub struct BulkOpResult {
     /// uses these to build a JSON list of `{ id, name, path }` items
     /// when the response shape calls for it.
     pub affected_ids: Vec<String>,
+    /// One entry per node whose write failed, with its classified cause.
+    /// Before 3.0 a failure was only the gap between `matched_count` and
+    /// `affected_count`, so a delete refused for native mirrors looked the
+    /// same as a transient blip, and nothing said how to clear it.
+    pub failures: Vec<BulkOpFailure>,
+}
+
+/// A node `apply_bulk_op` could not change, and why.
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkOpFailure {
+    pub id: String,
+    pub proximate_cause: &'static str,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
+    pub error: String,
 }
 
 /// Apply `op` to each node in `nodes` and return how many succeeded.
@@ -1330,6 +1632,7 @@ pub async fn apply_bulk_op(
     let mut footprint = MutationFootprint::new();
     let mut affected = 0usize;
     let mut affected_ids = Vec::with_capacity(nodes.len());
+    let mut failures: Vec<BulkOpFailure> = Vec::new();
     // The remove-tag pattern depends only on `operation_tag`, which is fixed
     // for the whole bulk operation — compile it ONCE here rather than per node
     // inside the loop. `None` when the op isn't RemoveTag or the tag is empty.
@@ -1339,21 +1642,21 @@ pub async fn apply_bulk_op(
         None
     };
     for node in nodes {
-        let success = match op {
-            BulkOp::Delete => client.delete_node(&node.id).await.is_ok(),
+        let outcome: Result<()> = match op {
+            BulkOp::Delete => client.delete_node(&node.id).await.map(|_| ()),
             // Verified (2026-09-14): a node whose read-back still shows the
             // old state counts as a FAILURE in `affected`.
-            BulkOp::Complete => client.set_completion_verified(&node.id, true).await.is_ok(),
-            BulkOp::Uncomplete => client.set_completion_verified(&node.id, false).await.is_ok(),
+            BulkOp::Complete => client.set_completion_verified(&node.id, true).await.map(|_| ()),
+            BulkOp::Uncomplete => client.set_completion_verified(&node.id, false).await.map(|_| ()),
             BulkOp::AddTag => {
                 let tag = operation_tag.expect("validated by requires_tag check above");
                 // Whole-tag idempotency via the shared helper: `None` means
                 // the node already carries the tag (skip the write, count as
                 // success); `Some(new_name)` is the appended form.
                 match crate::utils::tag_parser::add_tag_to_name(&node.name, tag) {
-                    None => true,
+                    None => Ok(()),
                     Some(new_name) => {
-                        client.edit_node(&node.id, Some(&new_name), None).await.is_ok()
+                        client.edit_node(&node.id, Some(&new_name), None).await.map(|_| ())
                     }
                 }
             }
@@ -1364,10 +1667,20 @@ pub async fn apply_bulk_op(
                     Some(re) => crate::utils::tag_parser::strip_tag_with_regex(re, &node.name),
                     None => node.name.clone(),
                 };
-                client.edit_node(&node.id, Some(&new_name), None).await.is_ok()
+                client.edit_node(&node.id, Some(&new_name), None).await.map(|_| ())
             }
         };
-        if success {
+        if let Err(e) = &outcome {
+            let (proximate_cause, retryable, hint) = failure_class(e);
+            failures.push(BulkOpFailure {
+                id: node.id.clone(),
+                proximate_cause,
+                retryable,
+                hint,
+                error: e.to_string(),
+            });
+        }
+        if outcome.is_ok() {
             affected += 1;
             affected_ids.push(node.id.clone());
             footprint.invalidate_node(&node.id);
@@ -1381,6 +1694,7 @@ pub async fn apply_bulk_op(
             matched_count: nodes.len(),
             affected_count: affected,
             affected_ids,
+            failures,
         },
         footprint,
     ))
@@ -1405,6 +1719,7 @@ pub async fn smart_insert_under_target(
     client: &WorkflowyClient,
     target_node_id: &str,
     content: &str,
+    placement: Position,
     ctx: &WorkflowContext<'_>,
 ) -> Result<(InsertContentOutcome, MutationFootprint)> {
     let parsed = parse_indented_content(content);
@@ -1413,21 +1728,21 @@ pub async fn smart_insert_under_target(
             reason: "Content cannot be empty".to_string(),
         });
     }
-    insert_content_via_indented(client, Some(target_node_id), parsed, ctx).await
+    insert_content_via_indented(client, Some(target_node_id), parsed, placement, ctx).await
 }
 
 // ---------------------------------------------------------------------
 // reorder_nodes
 // ---------------------------------------------------------------------
 
-/// Why a `reorder_nodes_via_priority` call returned partial success
+/// Why a `reorder_nodes_via_position` call returned partial success
 /// rather than complete. Maps 1:1 to the cancel/deadline signals the
 /// workflow observes between API calls. Reuses the same vocabulary
 /// as `PartialReason` so callers can route on a uniform set of
 /// strings across the workflow surface, but kept distinct because a
 /// reorder partial does NOT carry a resume cursor: the caller can
-/// safely re-issue the full ordered list (each reverse-priority-0
-/// move is idempotent) and the workflow will re-converge.
+/// safely re-issue the full ordered list (each reverse-order move to
+/// `top` is idempotent) and the workflow will re-converge.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReorderPartialReason {
@@ -1465,7 +1780,7 @@ pub enum ReorderEntry {
     Skipped { node_id: String },
 }
 
-/// Outcome of a `reorder_nodes_via_priority` call. Two terminal shapes:
+/// Outcome of a `reorder_nodes_via_position` call. Two terminal shapes:
 ///
 /// - [`ReorderOutcome::Complete`] — every id was attempted (success or
 ///   per-id failure recorded in `results`).
@@ -1498,24 +1813,24 @@ pub enum ReorderOutcome {
 ///
 /// ## Algorithm
 ///
-/// Workflowy's `move_node` priority is *position-relative-to-siblings*
-/// and re-normalises after every call: a naive forward loop with
-/// `priority = i` (for i = 0..N) interacts with the renormalisation
-/// in ways that depend on which other siblings the parent carries,
-/// and on huge subtrees a batched reorder can fight itself. The
-/// robust trick is to walk the desired list in **reverse** and pass
-/// `priority = 0` on every move:
+/// Walk the desired list in **reverse** and move each node with an
+/// explicit `position: "top"`:
 ///
 /// ```text
 /// desired order: [A, B, C, D]
-/// step 1: move D parent_id priority=0  → [D, …other siblings]
-/// step 2: move C parent_id priority=0  → [C, D, …]
-/// step 3: move B parent_id priority=0  → [B, C, D, …]
-/// step 4: move A parent_id priority=0  → [A, B, C, D, …]
+/// step 1: move D parent_id position=top  → [D, …other siblings]
+/// step 2: move C parent_id position=top  → [C, D, …]
+/// step 3: move B parent_id position=top  → [B, C, D, …]
+/// step 4: move A parent_id position=top  → [A, B, C, D, …]
 /// ```
 ///
-/// Each move plants its node at position 0; the previously-planted
-/// nodes shift one step right. After N moves the head of the parent's
+/// Placement is stated on every call rather than left to the API's
+/// default, and it uses `top`, the documented value, rather than an
+/// index whose meaning depends on where the node started. Until
+/// 2026-12-04 this sent `priority = 0`, which the API discards: the
+/// reorder worked only because a move with no placement happened to land
+/// at the head. Each move plants its node at the head; the
+/// previously-planted nodes shift one step right. After N moves the head of the parent's
 /// children is the desired sequence, regardless of how many other
 /// siblings were already there or how the upstream renormalises
 /// priorities between calls. Other siblings are pushed after the
@@ -1526,7 +1841,7 @@ pub enum ReorderOutcome {
 ///
 /// Each move is a real `move_node` POST — nodes not currently under
 /// `parent_id` are reparented as a side effect. This makes
-/// `reorder_nodes_via_priority` simultaneously a reorder AND a
+/// `reorder_nodes_via_position` simultaneously a reorder AND a
 /// "gather these nodes here in this order" operation, which matches
 /// the move-based primitive Workflowy exposes. Callers who only want
 /// to reorder strict siblings should pre-validate; the workflow
@@ -1536,7 +1851,7 @@ pub enum ReorderOutcome {
 ///
 /// - `node_ids` must be non-empty.
 /// - `node_ids` must not contain duplicates (the order would be
-///   undefined, and re-moving the same node to priority 0 in the
+///   undefined, and re-moving the same node to the head in the
 ///   same call is just slow with no net effect).
 /// - `node_ids.len()` must not exceed [`defaults::MAX_REORDER_NODES`].
 /// - No node id may equal `parent_id` (would attempt to make a node
@@ -1548,7 +1863,7 @@ pub enum ReorderOutcome {
 /// Checked between iterations. The workflow returns
 /// [`ReorderOutcome::Partial`] with the un-reached ids marked
 /// `Skipped` so the caller can re-issue the full list.
-pub async fn reorder_nodes_via_priority(
+pub async fn reorder_nodes_via_position(
     client: &WorkflowyClient,
     parent_id: &str,
     node_ids: &[String],
@@ -1623,7 +1938,7 @@ pub async fn reorder_nodes_via_priority(
             bailed = Some(ReorderPartialReason::Timeout);
             break;
         }
-        match client.move_node(id, parent_id, Some(0)).await {
+        match client.move_node(id, parent_id, Some(Position::Top)).await {
             Ok(()) => {
                 results[idx] = Some(ReorderEntry::Ok {
                     node_id: id.clone(),
@@ -1841,9 +2156,17 @@ where
     footprint.invalidate_cache_only(target_parent_id);
 
     // Create the root copy first so children can reparent under it.
+    // Explicit `top`: the head of the target is where a copy has always
+    // landed (it was the API's default for a create with no placement), and
+    // stating it keeps that from depending on a default.
     let (root_name, root_desc) = transform(root);
     let created_root = client
-        .create_node(&root_name, root_desc.as_deref(), Some(target_parent_id), None)
+        .create_node(
+            &root_name,
+            root_desc.as_deref(),
+            Some(target_parent_id),
+            Some(Position::Top),
+        )
         .await?;
     footprint.record_created(
         created_root.id.clone(),
@@ -1902,9 +2225,14 @@ where
             .cloned()
             .unwrap_or_else(|| new_root_id.clone());
 
+        // Explicit `bottom`: the queue yields each parent's children in
+        // display order, and appending keeps that order. With no placement
+        // every child landed at the head, so a copy came out with its
+        // siblings reversed (measured behaviour of a create with no
+        // position, 2026-12-04).
         let (name, desc) = transform(node);
         let created = client
-            .create_node(&name, desc.as_deref(), Some(&new_parent), None)
+            .create_node(&name, desc.as_deref(), Some(&new_parent), Some(Position::Bottom))
             .await?;
         footprint.record_created(
             created.id.clone(),
@@ -2175,6 +2503,11 @@ pub fn extract_unresolved_mirror_targets(nodes: &[WorkflowyNode]) -> Vec<String>
     let mut targets: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for node in nodes {
+        // A native mirror or origin is never classified, so its marker
+        // (inherited, for a mirror) needs no canonical resolved for it.
+        if node.is_native_mirror() || node.has_native_mirrors() {
+            continue;
+        }
         let desc = node.description.as_deref().unwrap_or("");
         if let Some(target) = extract_marker(desc, "mirror_of:") {
             let t = target.to_lowercase();
@@ -2784,7 +3117,7 @@ mod tests {
         .expect("test client builds");
         let ctx = WorkflowContext::default();
         let (outcome, footprint) =
-            insert_content_via_indented(&client, Some("any"), Vec::new(), &ctx)
+            insert_content_via_indented(&client, Some("any"), Vec::new(), Position::Bottom, &ctx)
                 .await
                 .expect("empty payload succeeds without API call");
         match outcome {
@@ -2817,7 +3150,7 @@ mod tests {
                 indent: 0,
             })
             .collect();
-        let err = insert_content_via_indented(&client, Some("any"), lines, &ctx)
+        let err = insert_content_via_indented(&client, Some("any"), lines, Position::Bottom, &ctx)
             .await
             .expect_err("above-cap payload must reject");
         assert!(
@@ -2848,7 +3181,7 @@ mod tests {
         let ctx = WorkflowContext::new(Some(&guard), None);
         let parsed = parse_indented_content("a\nb\nc");
         let (outcome, footprint) =
-            insert_content_via_indented(&client, Some("any"), parsed, &ctx)
+            insert_content_via_indented(&client, Some("any"), parsed, Position::Bottom, &ctx)
                 .await
                 .expect("pre-cancelled returns Ok(Partial)");
         match outcome {
@@ -2884,6 +3217,7 @@ mod tests {
             &client,
             None, // workspace root
             parsed,
+            Position::Bottom,
             &ctx,
         )
         .await
@@ -2951,7 +3285,7 @@ mod tests {
 
         let parsed = parse_indented_content("a\nb");
         let ctx = WorkflowContext::default();
-        let (outcome, _footprint) = insert_content_via_indented(&client, None, parsed, &ctx)
+        let (outcome, _footprint) = insert_content_via_indented(&client, None, parsed, Position::Bottom, &ctx)
             .await
             .expect("hard error must surface as Ok(Partial), not Err");
 
@@ -2981,56 +3315,156 @@ mod tests {
         }
     }
 
-    /// 2026-07-12 issue 2a: insert_content must assign an explicit,
-    /// monotonically-increasing priority per line in input order so an
-    /// ordered page is not reversed by Workflowy's head-placement of
-    /// priority-less creates. Each POST /nodes must carry `priority = idx`.
-    /// The three mocks are keyed on (name, priority) pairs and each is
-    /// required to be hit exactly once, so a wrong or missing priority
-    /// fails verification.
-    #[tokio::test]
-    async fn insert_content_assigns_ascending_priorities_per_line() {
+    /// Mount one create mock per (name, parent, position) triple, each
+    /// required exactly once, answering with `id`.
+    async fn mount_positioned_create(
+        mock: &wiremock::MockServer,
+        name: &str,
+        parent: &str,
+        position: serde_json::Value,
+        id: &str,
+    ) {
         use wiremock::matchers::{body_partial_json, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("POST"))
+            .and(path("/nodes"))
+            .and(body_partial_json(
+                serde_json::json!({"name": name, "parent_id": parent, "position": position}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"item_id": id})))
+            .expect(1)
+            .mount(mock)
+            .await;
+    }
 
-        let mock = MockServer::start().await;
-        for (idx, (name, id)) in [
-            ("a", "00000000-0000-0000-0000-0000000000aa"),
-            ("b", "00000000-0000-0000-0000-0000000000bb"),
-            ("c", "00000000-0000-0000-0000-0000000000cc"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            Mock::given(method("POST"))
-                .and(path("/nodes"))
-                .and(body_partial_json(
-                    serde_json::json!({"name": name, "priority": idx as i64}),
-                ))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(serde_json::json!({"item_id": id})),
-                )
-                .expect(1)
-                .mount(&mock)
-                .await;
+    /// No create request may carry a `priority` key: the API discards it,
+    /// and sending it is how the ordering defect hid for months.
+    async fn assert_no_priority_on_the_wire(mock: &wiremock::MockServer) {
+        for req in mock.received_requests().await.unwrap_or_default() {
+            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&req.body) {
+                assert!(body.get("priority").is_none(), "priority sent on the wire: {body}");
+            }
         }
+    }
+
+    /// Measured 2026-12-04: a create with no position lands at the head, so
+    /// an unplaced insert of A, B reads back B, A; `priority` is discarded.
+    /// Default placement is `bottom` for EVERY line, so the page lands in
+    /// input order after the parent's existing children, and nested lines
+    /// append under the node this insert just created.
+    #[tokio::test]
+    async fn insert_content_places_every_line_bottom_by_default() {
+        let mock = wiremock::MockServer::start().await;
+        let p = "00000000-0000-0000-0000-0000000000ff";
+        let a = "00000000-0000-0000-0000-0000000000aa";
+        mount_positioned_create(&mock, "a", p, serde_json::json!("bottom"), a).await;
+        mount_positioned_create(&mock, "a1", a, serde_json::json!("bottom"), "00000000-0000-0000-0000-0000000000a1").await;
+        mount_positioned_create(&mock, "a2", a, serde_json::json!("bottom"), "00000000-0000-0000-0000-0000000000a2").await;
+        mount_positioned_create(&mock, "b", p, serde_json::json!("bottom"), "00000000-0000-0000-0000-0000000000bb").await;
 
         let client = WorkflowyClient::new(mock.uri(), "test-key".to_string())
             .expect("client builds against mock");
-        let parsed = parse_indented_content("a\nb\nc");
+        let parsed = parse_indented_content("a\n  a1\n  a2\nb");
         let ctx = WorkflowContext::default();
-        let (outcome, _footprint) = insert_content_via_indented(&client, None, parsed, &ctx)
+        let (outcome, _footprint) =
+            insert_content_via_indented(&client, Some(p), parsed, Position::Bottom, &ctx)
+                .await
+                .expect("insert succeeds");
+        assert!(matches!(outcome, InsertContentOutcome::Complete { created_count: 4, .. }));
+        assert_no_priority_on_the_wire(&mock).await;
+    }
+
+    /// `top` puts the top-level group at the head IN ORDER: indices 0, 1, …
+    /// rather than `top` per line (which would reverse it). Nested lines
+    /// still append under their new parent.
+    #[tokio::test]
+    async fn insert_content_top_places_the_group_at_the_head_in_input_order() {
+        let mock = wiremock::MockServer::start().await;
+        let p = "00000000-0000-0000-0000-0000000000ff";
+        let a = "00000000-0000-0000-0000-0000000000aa";
+        mount_positioned_create(&mock, "a", p, serde_json::json!(0), a).await;
+        mount_positioned_create(&mock, "a1", a, serde_json::json!("bottom"), "00000000-0000-0000-0000-0000000000a1").await;
+        mount_positioned_create(&mock, "b", p, serde_json::json!(1), "00000000-0000-0000-0000-0000000000bb").await;
+        mount_positioned_create(&mock, "c", p, serde_json::json!(2), "00000000-0000-0000-0000-0000000000cc").await;
+
+        let client = WorkflowyClient::new(mock.uri(), "test-key".to_string())
+            .expect("client builds against mock");
+        let parsed = parse_indented_content("a\n  a1\nb\nc");
+        let ctx = WorkflowContext::default();
+        let (outcome, _footprint) =
+            insert_content_via_indented(&client, Some(p), parsed, Position::Top, &ctx)
+                .await
+                .expect("insert succeeds");
+        assert!(matches!(outcome, InsertContentOutcome::Complete { created_count: 4, .. }));
+        assert_no_priority_on_the_wire(&mock).await;
+    }
+
+    #[test]
+    fn insert_line_position_maps_group_placement_to_per_line_positions() {
+        assert_eq!(insert_line_position(Position::Bottom, 5), Position::Bottom);
+        assert_eq!(insert_line_position(Position::Top, 0), Position::Index(0));
+        assert_eq!(insert_line_position(Position::Top, 3), Position::Index(3));
+        assert_eq!(insert_line_position(Position::Index(4), 2), Position::Index(6));
+    }
+
+    /// Deep copies used to create every node with no placement, so each
+    /// child landed at the head and a copy came out with its siblings
+    /// reversed. The root copy goes to `top` (where it always landed) and
+    /// every descendant to `bottom`, preserving the source's order.
+    #[tokio::test]
+    async fn duplicate_subtree_preserves_sibling_order_with_explicit_positions() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let mock = wiremock::MockServer::start().await;
+        let src = "00000000-0000-0000-0000-000000000001";
+        let dst = "00000000-0000-0000-0000-000000000002";
+        Mock::given(method("GET"))
+            .and(path(format!("/nodes/{src}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": src, "name": "Source"
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/nodes"))
+            .and(query_param("parent_id", src))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "nodes": [
+                    {"id": "00000000-0000-0000-0000-00000000000a", "name": "first", "priority": 1},
+                    {"id": "00000000-0000-0000-0000-00000000000b", "name": "second", "priority": 2}
+                ]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/nodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"nodes": []})))
+            .mount(&mock)
+            .await;
+        let root_copy = "00000000-0000-0000-0000-0000000000c0";
+        mount_positioned_create(&mock, "Source", dst, serde_json::json!("top"), root_copy).await;
+        mount_positioned_create(&mock, "first", root_copy, serde_json::json!("bottom"), "00000000-0000-0000-0000-0000000000c1").await;
+        mount_positioned_create(&mock, "second", root_copy, serde_json::json!("bottom"), "00000000-0000-0000-0000-0000000000c2").await;
+
+        let client = WorkflowyClient::new(mock.uri(), "test-key".to_string())
+            .expect("client builds against mock");
+        let ctx = WorkflowContext::default();
+        let (outcome, _fp) = duplicate_subtree(&client, src, dst, true, None, &ctx)
             .await
-            .expect("insert succeeds");
-        match outcome {
-            InsertContentOutcome::Complete { created_count, .. } => {
-                assert_eq!(created_count, 3);
-            }
-            other => panic!("expected Complete; got {other:?}"),
-        }
-        // Mock `.expect(1)` verification runs on drop — every (name, priority)
-        // pair must have matched exactly once.
+            .expect("duplicate succeeds");
+        assert_eq!(outcome.nodes_created, 3);
+        // The children must have been created first-then-second.
+        let names: Vec<String> = mock
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|b| b.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["Source", "first", "second"]);
+        assert_no_priority_on_the_wire(&mock).await;
     }
 
     /// `BulkOp::parse` accepts the exact wire strings both surfaces
@@ -3102,7 +3536,7 @@ mod tests {
         .expect("test client builds");
         let ctx = WorkflowContext::default();
         for body in ["", "   ", "\n\n\n"] {
-            let err = smart_insert_under_target(&client, "550e8400-e29b-41d4-a716-446655440000", body, &ctx)
+            let err = smart_insert_under_target(&client, "550e8400-e29b-41d4-a716-446655440000", body, Position::Bottom, &ctx)
                 .await
                 .expect_err("empty body must reject");
             assert!(
@@ -3131,7 +3565,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // reorder_nodes_via_priority — validation pinned without API touch
+    // reorder_nodes_via_position — validation pinned without API touch
     // -----------------------------------------------------------------
 
     fn test_client() -> WorkflowyClient {
@@ -3150,7 +3584,7 @@ mod tests {
     async fn reorder_nodes_rejects_empty_list_without_api_call() {
         let client = test_client();
         let ctx = WorkflowContext::default();
-        let err = reorder_nodes_via_priority(&client, "parent-uuid", &[], &ctx)
+        let err = reorder_nodes_via_position(&client, "parent-uuid", &[], &ctx)
             .await
             .expect_err("empty node_ids must reject");
         assert!(
@@ -3172,7 +3606,7 @@ mod tests {
             "node-b".to_string(),
             "node-a".to_string(),
         ];
-        let err = reorder_nodes_via_priority(&client, "parent-uuid", &ids, &ctx)
+        let err = reorder_nodes_via_position(&client, "parent-uuid", &ids, &ctx)
             .await
             .expect_err("duplicate ids must reject");
         let WorkflowyError::InvalidInput { reason } = err else {
@@ -3192,7 +3626,7 @@ mod tests {
         let client = test_client();
         let ctx = WorkflowContext::default();
         let ids = vec!["node-a".to_string(), "parent-uuid".to_string()];
-        let err = reorder_nodes_via_priority(&client, "parent-uuid", &ids, &ctx)
+        let err = reorder_nodes_via_position(&client, "parent-uuid", &ids, &ctx)
             .await
             .expect_err("parent in node_ids must reject");
         assert!(
@@ -3212,7 +3646,7 @@ mod tests {
         let ids: Vec<String> = (0..(defaults::MAX_REORDER_NODES + 1))
             .map(|i| format!("node-{i:04}"))
             .collect();
-        let err = reorder_nodes_via_priority(&client, "parent-uuid", &ids, &ctx)
+        let err = reorder_nodes_via_position(&client, "parent-uuid", &ids, &ctx)
             .await
             .expect_err("oversized node_ids must reject");
         let WorkflowyError::InvalidInput { reason } = err else {
@@ -3242,7 +3676,7 @@ mod tests {
 
         let ids = vec!["node-a".to_string(), "node-b".to_string(), "node-c".to_string()];
         let (outcome, footprint) =
-            reorder_nodes_via_priority(&client, "parent-uuid", &ids, &ctx)
+            reorder_nodes_via_position(&client, "parent-uuid", &ids, &ctx)
                 .await
                 .expect("pre-cancel returns Ok with Partial outcome");
 
@@ -3290,7 +3724,7 @@ mod tests {
 
         let ids = vec!["node-a".to_string()];
         let (outcome, _) =
-            reorder_nodes_via_priority(&client, "parent-uuid", &ids, &ctx)
+            reorder_nodes_via_position(&client, "parent-uuid", &ids, &ctx)
                 .await
                 .expect("past-deadline returns Ok with Partial outcome");
 
@@ -3623,5 +4057,135 @@ mod tests {
         };
         assert_eq!(transform(&root), ("Copy of Project".to_string(), Some("keep me".to_string())));
         assert_eq!(transform(&child), ("Task".to_string(), None));
+    }
+
+    #[test]
+    fn validate_native_mirror_admits_a_real_parent_at_an_edge_and_nothing_else() {
+        use crate::types::Position;
+        let canon = "11111111-2222-3333-4444-555555555555";
+        let parent = "66666666-7777-8888-9999-000000000000";
+        assert_eq!(
+            validate_native_mirror(canon, Some(parent), None, None).unwrap(),
+            (parent.to_string(), Position::Top),
+            "default placement is the top"
+        );
+        assert_eq!(
+            validate_native_mirror(canon, Some(parent), Some(Position::Bottom), Some("  ")).unwrap().1,
+            Position::Bottom,
+            "a blank pillar is no pillar"
+        );
+        for (why, parent, position, pillar) in [
+            ("root", None, None, None),
+            ("target key", Some("today"), None, None),
+            ("self", Some(canon), None, None),
+            ("index", Some(parent), Some(Position::Index(2)), None),
+            ("pillar", Some(parent), None, Some("lead")),
+        ] {
+            assert!(
+                matches!(
+                    validate_native_mirror(canon, parent, position, pillar),
+                    Err(WorkflowyError::InvalidInput { .. })
+                ),
+                "{why} must be refused as invalid input"
+            );
+        }
+    }
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn has_mirrors_400() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "code": "invalid_request",
+            "message": "Cannot delete a node that has mirrors"
+        }))
+    }
+
+    /// A transaction whose delete meets the has-mirrors refusal rolls back
+    /// and says why, with the recovery; and a rollback delete refused the
+    /// same way reports it on its own log entry rather than as a bare string.
+    #[tokio::test]
+    async fn transaction_delete_and_rollback_report_has_mirrors() {
+        let mock = MockServer::start().await;
+        let created = "880e8400-e29b-41d4-a716-446655440008";
+        let mirrored = "990e8400-e29b-41d4-a716-446655440009";
+        Mock::given(method("POST"))
+            .and(path("/nodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"item_id": created})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{mirrored}")))
+            .respond_with(has_mirrors_400())
+            .mount(&mock)
+            .await;
+        // The rollback's delete of the created node: mirrored meanwhile.
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{created}")))
+            .respond_with(has_mirrors_400())
+            .mount(&mock)
+            .await;
+        let client = WorkflowyClient::new(mock.uri(), "test-key".to_string()).unwrap();
+        let op = |kind: &str, node_id: Option<&str>, name: Option<&str>| TxnOp {
+            op: kind.to_string(),
+            node_id: node_id.map(String::from),
+            parent_id: None,
+            new_parent_id: None,
+            name: name.map(String::from),
+            description: None,
+            position: None,
+            expect_name: None,
+        };
+        let (outcome, _) = run_transaction(
+            &client,
+            vec![op("create", None, Some("scratch")), op("delete", Some(mirrored), None)],
+            &WorkflowContext::default(),
+        )
+        .await
+        .expect("a rolled-back transaction is Ok");
+        let v = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(v["status"], "rolled_back", "{v}");
+        assert_eq!(v["failed_at_index"], 1);
+        assert_eq!(v["proximate_cause"], "has_mirrors", "{v}");
+        assert_eq!(v["retryable"], false);
+        assert!(v["hint"].as_str().unwrap_or_default().contains("remove_mirror"), "{v}");
+        let rb = &v["rollback"][0];
+        assert_eq!(rb["ok"], false, "{v}");
+        assert_eq!(rb["proximate_cause"], "has_mirrors", "{v}");
+        assert!(rb["hint"].as_str().unwrap_or_default().contains("remove_mirror"), "{v}");
+    }
+
+    /// A bulk delete names each node it could not delete and why, so a
+    /// node refused for its mirrors is not a silent gap in `affected_count`.
+    #[tokio::test]
+    async fn bulk_delete_names_has_mirrors_failures() {
+        let mock = MockServer::start().await;
+        let ok_id = "aa0e8400-e29b-41d4-a716-44665544000a";
+        let mirrored = "bb0e8400-e29b-41d4-a716-44665544000b";
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{ok_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{mirrored}")))
+            .respond_with(has_mirrors_400())
+            .mount(&mock)
+            .await;
+        let client = WorkflowyClient::new(mock.uri(), "test-key".to_string()).unwrap();
+        let nodes = vec![
+            WorkflowyNode { id: ok_id.to_string(), name: "a".into(), ..Default::default() },
+            WorkflowyNode { id: mirrored.to_string(), name: "b".into(), ..Default::default() },
+        ];
+        let (result, _) = apply_bulk_op(&client, BulkOp::Delete, &nodes, None, &WorkflowContext::default())
+            .await
+            .expect("bulk apply");
+        assert_eq!(result.affected_count, 1);
+        assert_eq!(result.failures.len(), 1);
+        let f = &result.failures[0];
+        assert_eq!(f.id, mirrored);
+        assert_eq!(f.proximate_cause, "has_mirrors");
+        assert!(!f.retryable);
+        assert!(f.hint.unwrap_or_default().contains("remove_mirror"));
     }
 }

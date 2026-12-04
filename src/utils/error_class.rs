@@ -65,7 +65,31 @@ pub enum ProximateCause {
     /// reporting success against a generic update the API silently ignored.
     /// Retryable: a read-back can lag an accepted write.
     EffectNotObserved,
+    /// The API refused a delete because the node, or a node beneath it, is
+    /// the origin of native mirrors: `400 {"code":"invalid_request",
+    /// "message":"Cannot delete a node that has mirrors"}` (measured
+    /// 2026-12-04, production). Not retryable: the same delete fails until
+    /// the mirrors are gone, so the recovery is a different call
+    /// ([`HAS_MIRRORS_HINT`]), not a wait.
+    HasMirrors,
     Unknown,
+}
+
+/// The recovery for [`ProximateCause::HasMirrors`], shared by every surface
+/// that reports one (the MCP error envelope, a rolled-back transaction, a
+/// bulk failure entry) so the instruction cannot vary between them.
+pub const HAS_MIRRORS_HINT: &str =
+    "the node, or a node beneath it, is the origin of native mirrors, and the API refuses to \
+     delete it while they exist. Read `data.mirror.mirror_ids` on it (get_node, or get_subtree \
+     for a node beneath it), remove each listed mirror with remove_mirror, then retry the delete. \
+     Retrying the delete unchanged will fail the same way";
+
+/// Whether an upstream error body is the API's refusal to delete a node that
+/// has native mirrors. Matches the upstream message and, so a classified
+/// string re-classifies the same way, the cause slug itself.
+pub fn is_has_mirrors_body(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("has mirrors") || lower.contains("has_mirrors")
 }
 
 /// Whether an upstream error body carries Workflowy's edge-block signature.
@@ -95,6 +119,7 @@ impl ProximateCause {
             ProximateCause::RateLimited => "rate_limited",
             ProximateCause::UpstreamBlocked => "upstream_blocked",
             ProximateCause::EffectNotObserved => "effect_not_observed",
+            ProximateCause::HasMirrors => "has_mirrors",
             ProximateCause::Unknown => "unknown",
         }
     }
@@ -108,9 +133,16 @@ impl ProximateCause {
     /// reason: a `WFB(` body carries the literal "403", so leaving it later
     /// would let the auth branch shadow it and reinstate the misdiagnosis
     /// [`ProximateCause::UpstreamBlocked`] exists to prevent.
+    ///
+    /// The has-mirrors branch is first of all: its marker is a whole upstream
+    /// sentence no other failure produces, while the bare "429", "404" and
+    /// "403" that later branches test for can occur inside any node id the
+    /// message quotes.
     pub fn from_error_message(err_str: &str) -> ProximateCause {
         let lower = err_str.to_lowercase();
-        if lower.contains("429") || lower.contains("rate limit") {
+        if is_has_mirrors_body(&lower) {
+            ProximateCause::HasMirrors
+        } else if lower.contains("429") || lower.contains("rate limit") {
             ProximateCause::RateLimited
         } else if is_upstream_block_body(&lower) {
             ProximateCause::UpstreamBlocked
@@ -258,5 +290,22 @@ mod tests {
         ] {
             assert!(!c.is_retryable(), "{} should not be retryable", c.as_str());
         }
+    }
+
+    /// The API's refusal to delete a node with native mirrors classifies as
+    /// `has_mirrors` ahead of every other branch, including when the quoted
+    /// id happens to contain "429" or "404", and is not retryable.
+    #[test]
+    fn has_mirrors_refusal_outranks_every_branch_and_is_not_retryable() {
+        for msg in [
+            r#"API error 400: {"code":"invalid_request","message":"Cannot delete a node that has mirrors"}"#,
+            "delete 4290404a-0000-4000-8000-000000000403 failed: API error 400: Cannot delete a node that has mirrors",
+            "transaction step failed [has_mirrors]",
+        ] {
+            assert_eq!(ProximateCause::from_error_message(msg), ProximateCause::HasMirrors, "{msg}");
+        }
+        assert_eq!(ProximateCause::HasMirrors.as_str(), "has_mirrors");
+        assert!(!ProximateCause::HasMirrors.is_retryable());
+        assert!(HAS_MIRRORS_HINT.contains("remove_mirror") && HAS_MIRRORS_HINT.contains("mirror_ids"));
     }
 }

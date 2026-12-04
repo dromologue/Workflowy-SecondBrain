@@ -113,11 +113,11 @@ operation, are the reason to run this at all.
 
 | Category | Tools |
 |----------|-------|
-| Search & navigate | `node_at_path`, `resolve_link`, `search_nodes`, `find_node`, `get_node`, `list_children`, `tag_search`, `get_subtree`, `find_backlinks`, `path_of`, `find_by_tag_and_path`, `read_batch` |
-| Create & edit | `create_node`, `batch_create_nodes`, `insert_content`, `smart_insert`, `convert_markdown`, `edit_node`, `move_node`, `reorder_nodes`, `delete_node`, `complete_node`, `duplicate_node`, `create_from_template`, `bulk_update`, `bulk_tag`, `transaction`, `export_subtree` |
-| Mirror discipline | `create_mirror` (convention-based `mirror_of:` linking), `audit_mirrors` (finds broken and drifted mirrors) |
+| Search & navigate | `node_at_path`, `resolve_link`, `search_nodes`, `find_node`, `get_node`, `list_children`, `tag_search`, `get_subtree`, `find_backlinks`, `path_of`, `find_by_tag_and_path`, `read_batch`, `list_targets` |
+| Create & edit | `create_node`, `batch_create_nodes`, `insert_content`, `smart_insert`, `edit_node`, `move_node`, `reorder_nodes`, `delete_node`, `complete_node`, `duplicate_node`, `create_from_template`, `bulk_update`, `bulk_tag`, `transaction`, `export_subtree` |
+| Mirrors | `create_mirror` (a native Workflowy mirror by default; `native=false` for the `mirror_of:` convention), `remove_mirror`, `audit_mirrors` (classifies convention mirrors; counts native ones) |
 | Todos & scheduling | `list_todos`, `list_upcoming`, `list_overdue`, `daily_review`, `since` |
-| Project management | `get_project_summary`, `get_recent_changes` |
+| Project management | `get_project_summary`, `get_recent_changes`, `created_since` |
 | Diagnostics & ops | `workflowy_status`, `health_check`, `cancel_all`, `build_name_index`, `review`, `get_recent_tool_calls` |
 
 Highlights worth knowing before you need them:
@@ -139,15 +139,29 @@ Highlights worth knowing before you need them:
   cursor on *every* failure, so a rate-limited batch resumes exactly where
   it stopped, with no double-writes. `transaction` rolls back on failure.
 - **Ordering that matches the app.** Listings sort into Workflowy display
-  order; `insert_content` writes explicit ascending priorities;
-  `reorder_nodes` is the deterministic reorder primitive.
-- **Clean text in, rich nodes out.** Since the 2026.01 API parses markdown
-  in a node's name on write (so stored names carry `<b>`/`<a>`/`<time>`
-  markup), reads render back to clean display text (links keep their URL,
-  dates unwrap to their label) and search matches the visible text, not the
-  tags. `create_node` also takes an explicit `layout` (`todo`/`h1`/`h2`/`h3`/
-  `code-block`/`quote-block`) so you can build headers and checklists
-  directly.
+  order. Placement is `position` (`top`, `bottom` or a 0-based index), which
+  the API honours on create and on move, including within the same parent;
+  `priority`, which it discards, survives only as a deprecated alias.
+  `insert_content` lands a page in input order, at the bottom by default.
+- **Target keys where a parent goes.** `inbox`, `today`, `tomorrow`,
+  `next_week`, `calendar` or a date (`2026-12-04`) can stand in for a parent
+  id, and the API resolves it. The account's own shortcut keys are listed by
+  `list_targets` but not accepted; pass the id of the node a shortcut names. They are refused wherever the id names a node being
+  deleted, edited, completed, moved or un-mirrored.
+- **Native mirrors.** `create_mirror` makes a real Workflowy mirror: one node
+  shown in two places, which cannot drift. `remove_mirror` takes one down
+  and leaves the origin. The API refuses to delete a node that has mirrors;
+  the error says `has_mirrors` and names the recovery.
+- **What was added, not just what was touched.** `created_since` reads the
+  whole tree in one export and reports the nodes created in a window under
+  the roots you name. The export is throttled to about one call a minute.
+- **Clean text in, rich nodes out.** The API parses markdown in a node's
+  name on every write (so stored names carry `<b>`/`<a>`/`<time>` markup);
+  reads render back to clean display text (links keep their URL, dates
+  unwrap to their label) and search matches the visible text, not the
+  tags. `create_node` and `edit_node` take an explicit `layout_mode`
+  (`todo`/`h1`/`h2`/`h3`/`code-block`/`quote-block`) so you can build
+  headers and checklists directly.
 
 Conventions parsed from node text: tags (`#project`), assignees (`@alice`),
 due dates (`due:2026-03-15`, `#due-2026-03-15`, or a bare date).

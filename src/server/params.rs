@@ -19,7 +19,7 @@
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::types::NodeId;
+use crate::types::{de_opt_position, NodeId, Position};
 use crate::utils::lenient_int::{de_opt_string_or_int, de_string_or_int};
 
 
@@ -62,7 +62,7 @@ pub struct SearchNodesParams {
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Get a specific node by its ID")]
 pub struct GetNodeParams {
-    #[schemars(description = "The UUID of the node to retrieve")]
+    #[schemars(description = "The node to retrieve: a UUID or short hash. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub node_id: NodeId,
 }
 
@@ -82,17 +82,28 @@ pub struct CreateNodeParams {
     /// stripped or coerced the parameter strand a write at the root
     /// undetected. The success message names the resolved parent so the
     /// caller can audit placement.
-    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected.")]
+    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub parent_id: NodeId,
-    #[schemars(description = "Priority (position) among siblings. Lower = higher position")]
+    /// Sibling placement, sent as the API's `position` field, which it
+    /// honours (measured 2026-12-04). A create with no position lands at the
+    /// head of the parent.
+    #[schemars(description = "Where the node goes among its siblings: \"top\", \"bottom\", or a 0-based index. Omit for the API default, which is the top.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
+    /// Deprecated alias kept for 3.0 callers: the API never honoured
+    /// `priority`, so `priority: n` is read as `position: n`.
+    #[schemars(description = "DEPRECATED alias for an integer `position` (the API discards `priority`; this server sends it as `position`). Refused when `position` is also supplied, and when negative.")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub priority: Option<i32>,
     /// Node type, set directly rather than via a markdown prefix in `name`.
     /// The API also infers this from a `name` prefix (`# ` -> h1, `- [ ]` ->
     /// todo, ` ``` ` -> code-block, `> ` -> quote-block); this parameter is
-    /// the explicit form. Invalid values are rejected at the handler.
-    #[schemars(description = "Optional node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block. Omit for the default (bullets). The API also infers this from a markdown prefix in the name.")]
-    pub layout: Option<String>,
+    /// the explicit form. Canonical name `layout_mode` (the API's own field
+    /// is `layoutMode`); `layout` is accepted as an alias for 2.x callers.
+    /// Invalid values are rejected at the handler before any write.
+    #[serde(default, alias = "layout")]
+    #[schemars(description = "Optional node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block, sent as the API's layoutMode. Accepts `layout` as an alias. The API also infers a type from a markdown prefix in the name.")]
+    pub layout_mode: Option<String>,
     /// Optional best-effort idempotency key. Supply a stable, caller-generated
     /// token (e.g. a UUID) to make a retry of THIS create safe: if the same
     /// key was already used for a successful create within the server's
@@ -116,6 +127,11 @@ pub struct EditNodeParams {
     pub name: Option<String>,
     #[schemars(description = "New description for the node (leave empty to keep current)")]
     pub description: Option<String>,
+    /// Change the node's type. Sent in its own POST, so it cannot clobber
+    /// the name or note.
+    #[serde(default, alias = "layout")]
+    #[schemars(description = "New node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block. Accepts `layout` as an alias.")]
+    pub layout_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
@@ -152,9 +168,15 @@ pub struct CompleteNodeParams {
 pub struct MoveNodeParams {
     #[schemars(description = "The UUID of the node to move")]
     pub node_id: NodeId,
-    #[schemars(description = "The UUID of the new parent node")]
+    #[schemars(description = "The new parent: a UUID or short hash. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub new_parent_id: NodeId,
-    #[schemars(description = "Position among siblings in the new parent")]
+    /// Placement under the new parent, sent as the API's `position` field.
+    /// Honoured within the same parent too (measured 2026-12-04), so this
+    /// is a reliable in-place reorder for a single node.
+    #[schemars(description = "Where the node goes among its new siblings: \"top\", \"bottom\", or the 0-based index it should occupy after the move. Honoured within the same parent too. Omit for the API default.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
+    #[schemars(description = "DEPRECATED alias for an integer `position` (the API discards `priority`; this server sends it as `position`). Refused when `position` is also supplied, and when negative.")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub priority: Option<i32>,
 }
@@ -175,7 +197,7 @@ pub struct GetChildrenParams {
     /// symptom to callers (correctly) sending `parent_id`, which serde
     /// silently dropped before `deny_unknown_fields` was wired in.
     #[serde(default, alias = "parent_id")]
-    #[schemars(description = "Parent node ID (UUID or short hash). Omit OR pass null to list the workspace root's top-level nodes. Accepts `parent_id` as an alias.")]
+    #[schemars(description = "Parent node ID (UUID or short hash). Omit OR pass null to list the workspace root's top-level nodes. Accepts `parent_id` as an alias. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub node_id: Option<NodeId>,
 }
 
@@ -216,10 +238,17 @@ pub struct InsertContentParams {
     /// batch_create_nodes, insert_content, create_mirror) to required
     /// `NodeId` with `""`-means-root, so the surfaces stay symmetric AND
     /// the null/stripped-parameter misroute is closed.
-    #[schemars(description = "Required parent node ID to insert content under (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected.")]
+    #[schemars(description = "Required parent node ID to insert content under (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub parent_id: NodeId,
     #[schemars(description = "Content in 2-space indented text format. Each line becomes a node, indentation creates hierarchy")]
     pub content: String,
+    /// Where the inserted group goes under `parent_id`. Every line is
+    /// created with an explicit position so the content lands in input
+    /// order whichever is chosen; nested lines always append under the node
+    /// this call created for them.
+    #[schemars(description = "Where the inserted top-level lines go under parent_id: \"bottom\" (default: after the existing children, so a chunked or resumed insert continues in order), \"top\" (at the head, in input order), or a 0-based index to start at. Content always lands in input order.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
@@ -259,17 +288,27 @@ pub struct FindNodeParams {
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "Search for a target node and insert content under it")]
+#[schemars(description = "Search for a target node and insert content under it, or insert under a named target directly")]
 pub struct SmartInsertParams {
-    #[schemars(description = "Search text to find the target node")]
-    pub search_query: String,
+    /// Exactly one of `search_query` and `target_id`.
+    #[schemars(description = "Search text to find the target node. Exactly one of search_query and target_id is required.")]
+    pub search_query: Option<String>,
+    /// Skip the search and insert under this node or target key. Lets a
+    /// caller write to `today` or `inbox` in one call.
+    #[serde(default)]
+    #[schemars(description = "Insert under this node instead of searching: a UUID, a short hash, or a Workflowy target key (inbox, today, tomorrow, next_week, calendar, YYYY, YYYY-MM, YYYY-MM-DD); not a custom shortcut key. Exactly one of search_query and target_id is required.")]
+    pub target_id: Option<NodeId>,
     #[schemars(description = "Content in 2-space indented text format to insert")]
     pub content: String,
     #[schemars(description = "1-based selection index when multiple matches exist")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub selection: Option<usize>,
-    #[schemars(description = "Insert position: 'top' or 'bottom' (default: 'bottom')")]
-    pub position: Option<String>,
+    /// Was a free-form string the handler never read, so every
+    /// smart_insert landed reversed at the head whatever was passed. Now the
+    /// same placement `insert_content` takes.
+    #[schemars(description = "Where the inserted lines go under the target: \"bottom\" (default), \"top\", or a 0-based index. Content always lands in input order.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
     #[schemars(description = "Maximum tree depth to search (default: 3)")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub max_depth: Option<usize>,
@@ -296,6 +335,26 @@ pub struct DailyReviewParams {
     #[schemars(description = "Maximum tree depth to search (default: 5)")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub max_depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Nodes CREATED in a time window, grouped under the roots that contain them, from one bulk export of the whole tree")]
+pub struct CreatedSinceParams {
+    #[schemars(description = "Look back this many days from now (default 7). Ignored when since_unix_seconds is supplied.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub days: Option<i64>,
+    #[schemars(description = "Window start, unix seconds (the API's own unit; a millisecond value is recognised by its size). Overrides days.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub since_unix_seconds: Option<i64>,
+    #[schemars(description = "Optional exclusive window end, unix seconds. Omit for now.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub until_unix_seconds: Option<i64>,
+    #[schemars(description = "Node ids (UUID or short hash) to group the answer under. Omit for the whole tree as one group. A root not in the tree read is reported present:false, never as an empty list.")]
+    pub root_ids: Option<Vec<NodeId>>,
+    #[schemars(description = "Most entries listed per root (default 200). added_count always gives the full number.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
@@ -453,16 +512,6 @@ pub struct BulkUpdateParams {
     pub max_depth: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Convert markdown to Workflowy-compatible indented text format")]
-pub struct ConvertMarkdownParams {
-    #[schemars(description = "Markdown content to convert")]
-    pub markdown: String,
-    #[schemars(description = "If true, only return stats without converting (default: false)")]
-    pub analyze_only: Option<bool>,
-}
-
 #[derive(Debug, Deserialize, JsonSchema, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Quick diagnostic: verify Workflowy API reachability without a tree walk")]
@@ -502,9 +551,15 @@ pub struct BatchCreateOpParams {
     /// Pass empty string `""` for workspace root; UUID / short hash to
     /// scope. Omitting or `null` is rejected at the wire with a
     /// field-named error.
-    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected.")]
+    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub parent_id: NodeId,
-    #[schemars(description = "Optional priority/sort key (lower sorts earlier)")]
+    #[serde(default, alias = "layout")]
+    #[schemars(description = "Optional node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block, sent as the API's layoutMode. Accepts `layout` as an alias. The API also infers a type from a markdown prefix in the name.")]
+    pub layout_mode: Option<String>,
+    #[schemars(description = "Where the node goes among its siblings: \"top\", \"bottom\", or a 0-based index. Omit for the API default, which is the top. Operations run concurrently, so for an ordered run of siblings use explicit indices or \"bottom\" with insert_content instead.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
+    #[schemars(description = "DEPRECATED alias for an integer `position` (the API discards `priority`; this server sends it as `position`). Refused when `position` is also supplied, and when negative.")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub priority: Option<i32>,
 }
@@ -548,22 +603,25 @@ pub struct ReadBatchParams {
 pub struct TransactionOpParams {
     #[schemars(description = "Operation kind: create | edit | delete | move | complete | uncomplete")]
     pub op: String,
-    /// For create: parent_id and name (required), description/priority (optional).
+    /// For create: parent_id and name (required), description/position (optional).
     /// For edit: node_id (required), name and/or description.
     /// For delete: node_id (required).
-    /// For move: node_id, new_parent_id (required), priority (optional).
+    /// For move: node_id, new_parent_id (required), position (optional).
     /// For complete / uncomplete: node_id (required).
     #[schemars(description = "Node ID — required for edit, delete, and move operations")]
     pub node_id: Option<NodeId>,
-    #[schemars(description = "Parent node ID — required for create, ignored for others")]
+    #[schemars(description = "Parent node ID — required for create, ignored for others. May be a Workflowy target key (inbox, today, YYYY-MM-DD, …).")]
     pub parent_id: Option<NodeId>,
-    #[schemars(description = "Target parent ID — required for move operations")]
+    #[schemars(description = "Target parent ID — required for move operations. May be a Workflowy target key (inbox, today, YYYY-MM-DD, …). The node being moved may not.")]
     pub new_parent_id: Option<NodeId>,
     #[schemars(description = "Name field — required for create, optional for edit")]
     pub name: Option<String>,
     #[schemars(description = "Description/note — optional for create and edit")]
     pub description: Option<String>,
-    #[schemars(description = "Priority/sort key — optional for create and move")]
+    #[schemars(description = "Placement for create and move: \"top\", \"bottom\", or a 0-based index. Optional; ignored for other ops.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
+    #[schemars(description = "DEPRECATED alias for an integer `position` (the API discards `priority`; this server sends it as `position`). Refused when `position` is also supplied, and when negative.")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub priority: Option<i32>,
     /// Optional name-echo guard for `delete` ops only (ignored otherwise).
@@ -605,7 +663,7 @@ pub struct BulkTagParams {
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "Place a set of nodes in a specific order under a given parent. Each entry in `node_ids` becomes the next sibling under `parent_id`, in the order given. Nodes not currently under `parent_id` are reparented as a side effect — the call is a reorder primitive built on `move_node`, not a sibling-only assertion. The orchestration walks the desired list in reverse and issues `priority=0` for each move so the final state is the requested order at the head of the parent's children, regardless of how many other siblings the parent already has. Workflowy normalises priorities after each move; the reverse-priority-0 trick avoids the self-fighting batched-reorder problem the naive forward `priority=0,1,2,…` loop runs into.")]
+#[schemars(description = "Place a set of nodes in a specific order under a given parent. Each entry in `node_ids` becomes the next sibling under `parent_id`, in the order given. Nodes not currently under `parent_id` are reparented as a side effect — the call is a reorder primitive built on `move_node`, not a sibling-only assertion. The orchestration walks the desired list in reverse and moves each node to `position: \"top\"`, so the final state is the requested order at the head of the parent's children, regardless of how many other siblings the parent already has. To move a single node to a given index, `move_node` with `position` is enough.")]
 pub struct ReorderNodesParams {
     #[schemars(description = "Parent under which the listed nodes will be ordered. Required: the call refuses to guess. Pass a UUID or 12-char short hash.")]
     pub parent_id: NodeId,
@@ -619,7 +677,7 @@ pub struct ReorderNodesParams {
 pub struct SinceParams {
     #[schemars(description = "Node ID (full UUID or 12-char short hash)")]
     pub node_id: NodeId,
-    #[schemars(description = "Threshold timestamp in unix milliseconds. Returns whether node.last_modified >= this value.")]
+    #[schemars(description = "Threshold timestamp: unix milliseconds or unix seconds (values at or above 1e11 are read as milliseconds). Returns whether the node's modifiedAt (unix seconds) is at or after it.")]
     #[serde(deserialize_with = "de_string_or_int")]
     pub timestamp_unix_ms: i64,
 }
@@ -679,7 +737,7 @@ pub struct ExportSubtreeParams {
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-#[schemars(description = "Create a convention-based mirror of a canonical node under a new parent. Workflowy's public REST API does not expose native mirror creation, so this tool implements the documented `mirror_of:` / `canonical_of:` note convention that `audit_mirrors` already understands: a new node is created under target_parent with the same name as the canonical, its description carries `mirror_of: <canonical_uuid>`, and (optionally, when `pillar` is supplied) the canonical's description gains `canonical_of: <pillar>` if it lacks one. Edits to the canonical do NOT propagate to the mirror — the link is structural and human-curated, not live. Use this when you want a single canonical surfaced from multiple places in the workspace and want `audit_mirrors` to surface drift. The response carries `scope_resolved` so callers can verify what the server actually targeted; pass `dry_run=true` to preview the resolved canonical/target without writing.")]
+#[schemars(description = "Mirror a canonical node under a new parent. By default (native=true) this creates a NATIVE Workflowy mirror: one node shown in two places, so an edit through either changes both and nothing can drift. native=false keeps the note convention: a copy carrying `mirror_of: <canonical_uuid>`, with `canonical_of: <pillar>` written to the canonical when `pillar` is supplied, which `audit_mirrors` classifies. The response carries `mode` (native | convention) and `scope_resolved`; pass `dry_run=true` to preview without writing.")]
 pub struct CreateMirrorParams {
     #[schemars(description = "UUID or short hash of the canonical node to mirror. The mirror's name is copied verbatim from this node at creation time.")]
     pub canonical_node_id: NodeId,
@@ -688,12 +746,20 @@ pub struct CreateMirrorParams {
     /// scope. Omitting or `null` is rejected at the wire with a
     /// field-named error. The response's `scope_resolved` field names what
     /// the server actually resolved.
-    #[schemars(description = "Required parent under which the mirror should appear (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected.")]
+    #[schemars(description = "Required parent under which the mirror should appear (UUID or short hash). Pass empty string \"\" for workspace root (convention mirrors only; a native mirror needs a real parent); omitting or null is rejected.")]
     pub target_parent_id: NodeId,
-    #[schemars(description = "Optional priority/sort key for the mirror among its siblings (lower = earlier)")]
+    /// 3.0: native mirrors reached production, so they are the default. A
+    /// native mirror cannot drift; the convention is kept for callers that
+    /// rely on `mirror_of:` notes and the `audit_mirrors` classifications.
+    #[schemars(description = "Create a native Workflowy mirror (default true). Pass false for the convention-based copy with a `mirror_of:` note.")]
+    pub native: Option<bool>,
+    #[schemars(description = "Where the mirror goes among its new siblings: \"top\" (default) or \"bottom\"; a convention mirror also takes a 0-based index.")]
+    #[serde(default, deserialize_with = "de_opt_position")]
+    pub position: Option<Position>,
+    #[schemars(description = "DEPRECATED alias for an integer `position` (the API discards `priority`; this server sends it as `position`). Refused when `position` is also supplied, and when negative.")]
     #[serde(default, deserialize_with = "de_opt_string_or_int")]
     pub priority: Option<i32>,
-    #[schemars(description = "Optional pillar token (opaque, e.g. 'lead', 'build') to write to the canonical's `canonical_of:` marker if it lacks one. Skipped when omitted; if the canonical already has a canonical_of marker it is never overwritten.")]
+    #[schemars(description = "Convention mirrors only (native=false): optional pillar token (opaque, e.g. 'lead', 'build') to write to the canonical's `canonical_of:` marker if it lacks one. Refused with native=true. If the canonical already has a canonical_of marker it is never overwritten.")]
     pub pillar: Option<String>,
     /// 2026-05-09 failure-report addition: when batching mirror passes
     /// across a synthesis the caller wants to verify resolution before
@@ -704,6 +770,21 @@ pub struct CreateMirrorParams {
     #[schemars(description = "Resolve canonical and target without writing. Default false. When true the server returns the would-be mirror name, target_parent_id, and pillar-annotation decision; nothing is created and no canonical is annotated. Pair with the production call once the resolved scope is verified.")]
     pub dry_run: Option<bool>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Remove a native Workflowy mirror; the origin and any other mirrors are untouched")]
+pub struct RemoveMirrorParams {
+    /// The mirror node, never the origin. Deliberately a plain node id: a
+    /// target key is refused here as on every destructive target.
+    #[schemars(description = "The mirror node's id (UUID or short hash): the `mirror_id` create_mirror returned, or an id from an origin's `data.mirror.mirror_ids`. Not the origin.")]
+    pub mirror_id: NodeId,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "List the target keys Workflowy accepts in place of a node id")]
+pub struct ListTargetsParams {}
 
 /// Parameters for `audit_mirrors`. Defaults `root_id` to the user's
 /// Distillations subtree (the only place the mirror convention is
@@ -774,6 +855,33 @@ mod tests {
             serde_json::from_str(r#"{"name":"n","parent_id":"","priority":3100}"#).unwrap();
         assert_eq!(from_str.priority, Some(3100));
         assert_eq!(from_str.priority, from_int.priority);
+    }
+
+    /// `position` takes the edges, a JSON integer, or the stringified
+    /// integer the Cowork host sends; anything else fails AT THE WIRE, so a
+    /// bad placement can never reach a write.
+    #[test]
+    fn position_params_accept_edges_and_indices_and_refuse_the_rest() {
+        let top: CreateNodeParams =
+            serde_json::from_str(r#"{"name":"n","parent_id":"","position":"top"}"#).unwrap();
+        assert_eq!(top.position, Some(Position::Top));
+        let idx: MoveNodeParams =
+            serde_json::from_str(r#"{"node_id":"a","new_parent_id":"b","position":2}"#).unwrap();
+        assert_eq!(idx.position, Some(Position::Index(2)));
+        let stringified: InsertContentParams =
+            serde_json::from_str(r#"{"parent_id":"","content":"x","position":"3"}"#).unwrap();
+        assert_eq!(stringified.position, Some(Position::Index(3)));
+        let omitted: InsertContentParams =
+            serde_json::from_str(r#"{"parent_id":"","content":"x"}"#).unwrap();
+        assert_eq!(omitted.position, None);
+        for bad in [r#""middle""#, "-1", "1.5", "true"] {
+            let raw = format!(r#"{{"name":"n","parent_id":"","position":{}}}"#, bad);
+            assert!(
+                serde_json::from_str::<CreateNodeParams>(&raw).is_err(),
+                "position {} must be refused at the wire",
+                bad
+            );
+        }
     }
 
     #[test]

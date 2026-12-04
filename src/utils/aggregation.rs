@@ -132,22 +132,33 @@ pub fn compute_upcoming(
 }
 
 /// Recently-modified nodes within the last `hours_ago` window, newest
-/// first, capped at `limit`. `now_ms` taken as a parameter so tests
+/// first, capped at `limit`. `now_secs` taken as a parameter so tests
 /// can pass arbitrary timestamps; production passes
-/// `chrono::Utc::now().timestamp_millis()`.
+/// `chrono::Utc::now().timestamp()`.
+///
+/// **UNITS: SECONDS.** The Workflowy API returns `createdAt`,
+/// `modifiedAt` and `completedAt` as unix SECONDS (re-measured against
+/// production 2026-12-04). Until this release the helper took `now_ms`
+/// and built its cutoff in milliseconds, so it compared a ten-digit
+/// timestamp against a thirteen-digit floor, every node fell below it, and
+/// `get_recent_changes` / `daily_review`'s recent bucket /
+/// `get_project_summary`'s `recently_modified` returned nothing for every
+/// window, without erroring. The fixtures were milliseconds too, which is
+/// how a closed loop that never met the API survived. A caller passing
+/// milliseconds here reintroduces exactly that silence.
 pub fn compute_recent_changes(
     nodes: &[WorkflowyNode],
-    now_ms: i64,
+    now_secs: i64,
     hours_ago: i64,
     limit: usize,
 ) -> Vec<Value> {
     let map = build_node_map(nodes);
-    let cutoff_ms = now_ms - hours_ago * 60 * 60 * 1_000;
+    let cutoff_secs = now_secs - hours_ago * 60 * 60;
     let mut hits: Vec<Value> = nodes
         .iter()
         .filter_map(|n| {
             let ts = n.last_modified?;
-            if ts < cutoff_ms {
+            if ts < cutoff_secs {
                 return None;
             }
             Some(node_entry(
@@ -163,6 +174,245 @@ pub fn compute_recent_changes(
     hits.sort_by(|a, b| b["modifiedAt"].as_i64().cmp(&a["modifiedAt"].as_i64()));
     hits.truncate(limit);
     hits
+}
+
+/// The `since` answer, shared by the MCP tool and `wflow-do since`.
+///
+/// `threshold` is the caller's raw value. The public parameter is named in
+/// milliseconds (`timestamp_unix_ms`), but the API reports `modifiedAt` in
+/// unix SECONDS, and until 2026-12-04 both surfaces compared the two
+/// directly: a millisecond threshold sat three orders of magnitude above
+/// every real timestamp, so `changed_since` was `false` for every node. The
+/// threshold is now normalised through
+/// [`crate::utils::date_parser::epoch_to_secs`] (milliseconds or seconds,
+/// decided by magnitude) and the payload states both units so a reader
+/// never has to guess which one a number is in.
+pub fn compute_since(
+    node_id: &str,
+    name: &str,
+    last_modified_secs: Option<i64>,
+    threshold: i64,
+) -> Value {
+    let threshold_secs = crate::utils::date_parser::epoch_to_secs(threshold);
+    let changed = last_modified_secs.map(|lm| lm >= threshold_secs).unwrap_or(false);
+    json!({
+        "node_id": node_id,
+        "name": name,
+        "last_modified_unix_seconds": last_modified_secs,
+        "last_modified_unix_ms": last_modified_secs.map(|lm| lm * 1000),
+        "threshold_input": threshold,
+        "threshold_unix_seconds": threshold_secs,
+        "threshold_unix_ms": threshold_secs * 1000,
+        "changed_since": changed,
+    })
+}
+
+/// The window `created_since` reports on, from the caller's inputs: an
+/// explicit start (`since`, unix seconds, or milliseconds detected by
+/// magnitude) wins over `days` back from `now_secs` (default 7). `until`,
+/// when given, is an exclusive end in the same units. Shared by the MCP tool
+/// and `wflow-do created-since` so the two cannot read the same inputs as
+/// different windows.
+pub fn created_since_window(
+    now_secs: i64,
+    days: Option<i64>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Result<(i64, Option<i64>), String> {
+    use crate::utils::date_parser::epoch_to_secs;
+    let start = match (since, days) {
+        (Some(s), _) => epoch_to_secs(s),
+        (None, Some(d)) if d < 0 => return Err(format!("days must not be negative, got {d}")),
+        (None, d) => now_secs - d.unwrap_or(7) * crate::defaults::SECONDS_PER_DAY,
+    };
+    let end = until.map(epoch_to_secs);
+    if let Some(e) = end {
+        if e <= start {
+            return Err(format!(
+                "the window is empty: until ({e}) must be after since ({start}), both unix seconds"
+            ));
+        }
+    }
+    Ok((start, end))
+}
+
+/// One node created inside a `created_since` window.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedEntry {
+    pub id: String,
+    pub name: String,
+    /// Root-to-node display path, as every other list tool gives it.
+    pub path: String,
+    /// The folders between the reported root and the node, both excluded,
+    /// outermost first: the grouping a reader wants ("Link Themes > AI")
+    /// without having to strip the root back off `path`, whose segments
+    /// are truncated. Under the whole-tree scope, every ancestor.
+    pub under_root: Vec<String>,
+    /// `createdAt`, unix seconds.
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub completed: bool,
+}
+
+/// The arrivals under one requested root.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedSinceRoot {
+    /// `None` for the whole-tree scope (no roots requested).
+    pub root_id: Option<String>,
+    pub root_name: Option<String>,
+    pub root_path: Option<String>,
+    /// False when the root is not in the tree that was read: absent, or
+    /// withheld by the exclusion set. "Could not look" is reported as such,
+    /// never as an empty week.
+    pub present: bool,
+    /// Every node under the root, arrivals or not: the size of the surface
+    /// the arrivals are counted against.
+    pub descendants: usize,
+    /// Nodes under the root created in the window, before `limit`.
+    pub added_count: usize,
+    /// True when `added` was cut at `limit`.
+    pub truncated: bool,
+    /// Oldest first, capped at `limit`.
+    pub added: Vec<CreatedEntry>,
+}
+
+/// What `compute_created_since` reports.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedSince {
+    pub since_unix_seconds: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until_unix_seconds: Option<i64>,
+    /// Nodes read, after any exclusions.
+    pub scanned: usize,
+    /// Sum of `added_count` over the roots. A node under two requested
+    /// roots counts under each.
+    pub count: usize,
+    pub roots: Vec<CreatedSinceRoot>,
+}
+
+/// Nodes CREATED in `[since_secs, until_secs)`, grouped under `roots`.
+///
+/// Keyed on `createdAt`, which no other list tool reads:
+/// `compute_recent_changes` keys on `modifiedAt`, so a node retitled this
+/// week and a node added this week are the same to it, and an answer to
+/// "what arrived" built on it reports edits as arrivals.
+///
+/// Built for a COMPLETE tree (`WorkflowyClient::export_all`). A bounded walk
+/// stops quietly at its budget on a large subtree, and an under-read week
+/// cannot be told from a quiet one. Each root's membership comes from one
+/// descent through a children map, so the cost is linear in the tree per
+/// root. An empty `roots` reports the whole input as one block.
+pub fn compute_created_since(
+    nodes: &[WorkflowyNode],
+    roots: &[String],
+    since_secs: i64,
+    until_secs: Option<i64>,
+    limit: usize,
+) -> CreatedSince {
+    use crate::utils::html::render_display;
+    use std::collections::{HashMap, HashSet};
+
+    let map = build_node_map(nodes);
+    let mut children: HashMap<&str, Vec<&WorkflowyNode>> = HashMap::new();
+    for n in nodes {
+        if let Some(p) = n.parent_id.as_deref() {
+            children.entry(p).or_default().push(n);
+        }
+    }
+    let in_window = |n: &WorkflowyNode| {
+        n.created_at
+            .is_some_and(|c| c >= since_secs && until_secs.is_none_or(|u| c < u))
+    };
+    // Folders between `root` (exclusive; `None` = the top) and `n`
+    // (exclusive), outermost first. The seen-set is the cycle guard.
+    let under_root = |n: &WorkflowyNode, root: Option<&str>| -> Vec<String> {
+        let mut segs = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut cur = n.parent_id.as_deref();
+        while let Some(pid) = cur {
+            if Some(pid) == root || !seen.insert(pid) {
+                break;
+            }
+            match map.get(pid) {
+                Some(parent) => {
+                    segs.push(render_display(&parent.name));
+                    cur = parent.parent_id.as_deref();
+                }
+                None => break,
+            }
+        }
+        segs.reverse();
+        segs
+    };
+    let entry = |n: &WorkflowyNode, root: Option<&str>| CreatedEntry {
+        id: n.id.clone(),
+        name: render_display(&n.name),
+        path: build_node_path_with_map(&n.id, &map),
+        under_root: under_root(n, root),
+        created_at: n.created_at.unwrap_or_default(),
+        modified_at: n.last_modified,
+        description: n.description.as_deref().map(render_display),
+        parent_id: n.parent_id.clone(),
+        completed: is_completed(n),
+    };
+    // Members of one scope, root excluded; `None` = every node.
+    let members = |root: Option<&str>| -> Vec<&WorkflowyNode> {
+        let Some(root) = root else {
+            return nodes.iter().collect();
+        };
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::from([root]);
+        let mut stack: Vec<&str> = vec![root];
+        while let Some(id) = stack.pop() {
+            for kid in children.get(id).into_iter().flatten() {
+                if seen.insert(kid.id.as_str()) {
+                    out.push(*kid);
+                    stack.push(kid.id.as_str());
+                }
+            }
+        }
+        out
+    };
+
+    let scopes: Vec<Option<&str>> = if roots.is_empty() {
+        vec![None]
+    } else {
+        roots.iter().map(|r| Some(r.as_str())).collect()
+    };
+    let mut blocks = Vec::with_capacity(scopes.len());
+    let mut count = 0usize;
+    for root in scopes {
+        let root_node = root.and_then(|r| map.get(r).copied());
+        let present = root.is_none() || root_node.is_some();
+        let scope_nodes = if present { members(root) } else { Vec::new() };
+        let mut added: Vec<&WorkflowyNode> =
+            scope_nodes.iter().copied().filter(|n| in_window(n)).collect();
+        added.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let added_count = added.len();
+        count += added_count;
+        blocks.push(CreatedSinceRoot {
+            root_id: root.map(str::to_string),
+            root_name: root_node.map(|n| render_display(&n.name)),
+            root_path: root_node.map(|n| build_node_path_with_map(&n.id, &map)),
+            present,
+            descendants: scope_nodes.len(),
+            added_count,
+            truncated: added_count > limit,
+            added: added.into_iter().take(limit).map(|n| entry(n, root)).collect(),
+        });
+    }
+    CreatedSince {
+        since_unix_seconds: since_secs,
+        until_unix_seconds: until_secs,
+        scanned: nodes.len(),
+        count,
+        roots: blocks,
+    }
 }
 
 /// Filter nodes to todos matching the given status (`all` /
@@ -295,7 +545,7 @@ pub struct ProjectSummary {
     pub root: ProjectSummaryRoot,
     pub stats: ProjectSummaryStats,
     /// 20-most-recent-first nodes whose `last_modified` is newer than
-    /// `now_ms - recent_days * 86_400_000`. Capped at 20 because the
+    /// `now_secs - recent_days * 86_400`. Capped at 20 because the
     /// MCP wire surface has carried that cap since the original
     /// handler and consumers depend on a bounded list.
     pub recently_modified: Vec<Value>,
@@ -332,7 +582,7 @@ pub struct ProjectSummaryStats {
 ///
 /// Returns `None` when `root_id` is not present in `nodes` — the
 /// caller surfaces this as a `not found` validation failure rather
-/// than an empty summary. `today` and `now_ms` are taken as
+/// than an empty summary. `today` and `now_secs` are taken as
 /// parameters (no system-clock reads) so the function is pure and
 /// tests can pass deterministic values.
 ///
@@ -345,7 +595,7 @@ pub fn compute_project_summary(
     nodes: &[WorkflowyNode],
     root_id: &str,
     today: chrono::NaiveDate,
-    now_ms: i64,
+    now_secs: i64,
     include_tags: bool,
     recent_days: i64,
 ) -> Option<ProjectSummary> {
@@ -353,7 +603,8 @@ pub fn compute_project_summary(
     let root = nodes.iter().find(|n| n.id == root_id)?;
     let root_path = build_node_path_with_map(&root.id, &map);
 
-    let recent_cutoff = now_ms - recent_days * 86_400_000;
+    // SECONDS, not millis: see `compute_recent_changes`.
+    let recent_cutoff = now_secs - recent_days * 86_400;
 
     let mut total = 0usize;
     let mut todo_total = 0usize;
@@ -489,12 +740,12 @@ pub struct DailyReviewSummary {
 ///   helper signature matches `compute_recent_changes`.
 /// - `*_limit`: per-bucket caps applied AFTER sorting.
 ///
-/// `today` and `now_ms` are taken as parameters so the function is
+/// `today` and `now_secs` (unix SECONDS) are taken as parameters so the function is
 /// pure and tests can supply deterministic values.
 pub fn compute_daily_review(
     nodes: &[WorkflowyNode],
     today: chrono::NaiveDate,
-    now_ms: i64,
+    now_secs: i64,
     upcoming_days: i64,
     recent_days: i64,
     overdue_limit: usize,
@@ -509,7 +760,7 @@ pub fn compute_daily_review(
     due_soon.truncate(due_soon_limit);
 
     let mut recent_changes =
-        compute_recent_changes(nodes, now_ms, recent_days * 24, recent_limit);
+        compute_recent_changes(nodes, now_secs, recent_days * 24, recent_limit);
     recent_changes.truncate(recent_limit);
 
     let top_pending = filter_todos(nodes, "pending", None, pending_limit);
@@ -522,7 +773,8 @@ pub fn compute_daily_review(
     let mut pending_todos = 0usize;
     let mut due_today = 0usize;
     let mut modified_today = 0usize;
-    let recent_cutoff = now_ms - recent_days * 86_400_000;
+    // SECONDS, not millis: see `compute_recent_changes`.
+    let recent_cutoff = now_secs - recent_days * 86_400;
 
     for node in nodes {
         total_nodes += 1;
@@ -579,7 +831,7 @@ mod tests {
         a.description = Some("from the store".into());
         let b = node("b", "Read leadership book #leadership");
         let mut c = node("c", "done task #shop");
-        c.completed_at = Some(1700000000000);
+        c.completed_at = Some(1_787_995_633);
         let d = node("d", "unrelated note");
         let nodes = vec![a, b, c.clone(), d];
 
@@ -633,7 +885,7 @@ mod tests {
     fn compute_overdue_excludes_completed_unless_include_completed() {
         let mut a = node("a", "completed and overdue");
         a.description = Some("due:2026-04-25".into());
-        a.completed_at = Some(1700000000000);
+        a.completed_at = Some(1_787_995_633);
 
         let today = NaiveDate::from_ymd_opt(2026, 5, 3).unwrap();
         assert!(compute_overdue(&std::slice::from_ref(&a), today, false).is_empty());
@@ -665,17 +917,67 @@ mod tests {
 
     #[test]
     fn compute_recent_changes_respects_window_and_limit() {
+        // SECONDS throughout, as the API sends them. These fixtures were
+        // milliseconds until 2026-12-04, which made the test agree with the
+        // helper and both disagree with the API.
         let mut now = node("now", "modified recently");
-        now.last_modified = Some(1700000000000);
+        now.last_modified = Some(1_787_990_000);
         let mut old = node("old", "modified long ago");
-        old.last_modified = Some(1600000000000);
+        old.last_modified = Some(1_700_000_000);
         let mut newer = node("newer", "modified more recently");
-        newer.last_modified = Some(1700001000000);
+        newer.last_modified = Some(1_787_995_633);
 
-        let now_ms = 1700002000000;
-        let hits = compute_recent_changes(&[now, old, newer], now_ms, 24, 10);
+        let now_secs = 1_788_000_000;
+        let hits = compute_recent_changes(&[now, old, newer], now_secs, 24, 10);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0]["id"].as_str(), Some("newer"), "newest first");
+        let capped = compute_recent_changes(&hits_fixture(), now_secs, 24, 1);
+        assert_eq!(capped.len(), 1, "limit caps the list");
+    }
+
+    fn hits_fixture() -> Vec<WorkflowyNode> {
+        let mut a = node("a", "a");
+        a.last_modified = Some(1_787_990_000);
+        let mut b = node("b", "b");
+        b.last_modified = Some(1_787_995_633);
+        vec![a, b]
+    }
+
+    /// Regression against the real defect rather than a synthetic one: the
+    /// timestamp below is a `modifiedAt` the production API returned
+    /// (2026-08-29T10:27Z), read one day later. Under the old millisecond
+    /// cutoff a seven-day window excluded it, silently, and a caller could
+    /// not tell that answer from a quiet week.
+    #[test]
+    fn recent_changes_reads_api_timestamps_as_seconds() {
+        let mut real = node("real", "a node modified yesterday");
+        real.last_modified = Some(1_787_995_633);
+        let now_secs = 1_788_077_226; // 2026-08-30T09:07Z
+        let hits = compute_recent_changes(std::slice::from_ref(&real), now_secs, 7 * 24, 50);
+        assert_eq!(hits.len(), 1, "a node modified yesterday is inside a seven-day window");
+
+        // The old bug, stated so it cannot return quietly: a millisecond
+        // floor sits three orders of magnitude above every real timestamp.
+        let ms_floor = now_secs * 1_000 - 7 * 24 * 3_600 * 1_000;
+        assert!(real.last_modified.unwrap() < ms_floor);
+    }
+
+    /// The `since` threshold is named in milliseconds and the API's
+    /// `modifiedAt` is in seconds; both forms of the same instant must give
+    /// the same answer, and a node modified after it must report changed.
+    #[test]
+    fn since_compares_in_seconds_whatever_unit_the_threshold_arrives_in() {
+        let lm = Some(1_787_995_633); // a real modifiedAt, seconds
+        let ms = compute_since("n", "x", lm, 1_787_900_000_000);
+        let secs = compute_since("n", "x", lm, 1_787_900_000);
+        assert_eq!(ms["changed_since"], json!(true), "ms threshold before the edit");
+        assert_eq!(secs["changed_since"], json!(true), "seconds threshold before the edit");
+        assert_eq!(ms["threshold_unix_seconds"], secs["threshold_unix_seconds"]);
+        let later = compute_since("n", "x", lm, 1_788_000_000_000);
+        assert_eq!(later["changed_since"], json!(false), "threshold after the edit");
+        assert_eq!(later["last_modified_unix_ms"], json!(1_787_995_633_000i64));
+        let unknown = compute_since("n", "x", None, 1_787_900_000);
+        assert_eq!(unknown["changed_since"], json!(false));
     }
 
     #[test]
@@ -684,7 +986,7 @@ mod tests {
         t1.layout_mode = Some("todo".into());
         let mut t2 = node("t2", "[x] write more tests");
         t2.layout_mode = Some("todo".into());
-        t2.completed_at = Some(1700000000000);
+        t2.completed_at = Some(1_787_995_633);
         let regular = node("r1", "not a todo");
 
         let pending = filter_todos(&[t1.clone(), t2.clone(), regular.clone()], "pending", None, 10);
@@ -731,12 +1033,12 @@ mod tests {
         t1.layout_mode = Some("todo".into());
         let mut t2 = node("t2", "[x] done #a #b");
         t2.layout_mode = Some("todo".into());
-        t2.completed_at = Some(1700000000000);
+        t2.completed_at = Some(1_787_995_633);
         let mut overdue_node = node("o1", "[ ] overdue");
         overdue_node.layout_mode = Some("todo".into());
         overdue_node.description = Some("due:2026-04-25".into());
         let mut recent_node = node("r1", "modified recently");
-        recent_node.last_modified = Some(1_700_000_500_000);
+        recent_node.last_modified = Some(1_787_995_633); // seconds, as the API sends
 
         let root = node("root", "Root");
         let nodes = vec![
@@ -747,9 +1049,9 @@ mod tests {
             recent_node,
         ];
         let today = NaiveDate::from_ymd_opt(2026, 5, 16).unwrap();
-        let now_ms = 1_700_001_000_000i64;
+        let now_secs = 1_788_000_000i64;
 
-        let summary = compute_project_summary(&nodes, "root", today, now_ms, true, 7)
+        let summary = compute_project_summary(&nodes, "root", today, now_secs, true, 7)
             .expect("root present");
 
         assert_eq!(summary.stats.total_nodes, 5);
@@ -807,14 +1109,14 @@ mod tests {
         let mut pending_n = node("p1", "[ ] just a pending todo");
         pending_n.layout_mode = Some("todo".into());
         let mut recent_n = node("r1", "modified recently");
-        recent_n.last_modified = Some(1_700_000_500_000);
+        recent_n.last_modified = Some(1_787_995_633); // seconds, as the API sends
 
         let today = NaiveDate::from_ymd_opt(2026, 5, 16).unwrap();
-        let now_ms = 1_700_001_000_000i64;
+        let now_secs = 1_788_000_000i64;
         let review = compute_daily_review(
             &[overdue_n, soon_n, pending_n, recent_n],
             today,
-            now_ms,
+            now_secs,
             7,    // upcoming_days
             1,    // recent_days
             10,   // overdue_limit
@@ -835,5 +1137,82 @@ mod tests {
         assert_eq!(review.summary.overdue_count, 1);
         assert_eq!(review.summary.pending_todos, 3);
         assert_eq!(review.summary.modified_today, 1);
+    }
+
+    fn created(id: &str, name: &str, parent: Option<&str>, created: i64) -> WorkflowyNode {
+        WorkflowyNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            parent_id: parent.map(String::from),
+            created_at: Some(created),
+            ..Default::default()
+        }
+    }
+
+    /// A node edited in the window is not a node added in it. Only
+    /// `createdAt` decides, the window's end is exclusive, the descendant
+    /// count covers the whole surface, and `under_root` excludes both ends.
+    #[test]
+    fn created_since_counts_additions_not_edits() {
+        let mut edited = created("edited", "old link, retitled", Some("folder"), 1_700_500_000);
+        edited.last_modified = Some(1_787_900_100);
+        let nodes = vec![
+            created("root", "Links", None, 1_700_000_000),
+            created("folder", "<b>Theme</b> AI", Some("root"), 1_700_000_000),
+            created("added", "new link", Some("folder"), 1_787_900_000),
+            created("late", "after the window", Some("folder"), 1_788_000_000),
+            edited,
+        ];
+        let out = compute_created_since(&nodes, &["root".into()], 1_787_800_000, Some(1_788_000_000), 50);
+        assert_eq!(out.count, 1);
+        let block = &out.roots[0];
+        assert!(block.present);
+        assert_eq!(block.descendants, 4, "folder, added, late, edited");
+        assert_eq!(block.added[0].id, "added");
+        assert_eq!(block.added[0].under_root, vec!["Theme AI".to_string()], "rendered, root and node excluded");
+        assert_eq!(block.root_name.as_deref(), Some("Links"));
+    }
+
+    /// "Could not look" is not "nothing was added".
+    #[test]
+    fn created_since_reports_a_missing_root_as_absent() {
+        let nodes = vec![created("a", "elsewhere", None, 1_787_900_000)];
+        let out = compute_created_since(&nodes, &["gone".into()], 1_787_800_000, None, 50);
+        assert!(!out.roots[0].present);
+        assert_eq!(out.roots[0].added_count, 0);
+        assert_eq!(out.count, 0);
+    }
+
+    /// `limit` caps each root's list, oldest first, while `added_count`
+    /// keeps the true total and `truncated` says the list was cut. With no
+    /// roots the whole tree is one block.
+    #[test]
+    fn created_since_caps_per_root_and_reads_the_whole_tree_without_roots() {
+        let mut nodes = vec![created("root", "Inbox", None, 1)];
+        for i in 0..5 {
+            nodes.push(created(&format!("n{i}"), "item", Some("root"), 1_787_900_000 + i));
+        }
+        let out = compute_created_since(&nodes, &["root".into()], 1_787_800_000, None, 2);
+        let block = &out.roots[0];
+        assert_eq!((block.added_count, block.added.len(), block.truncated), (5, 2, true));
+        assert_eq!(block.added[0].id, "n0");
+        let whole = compute_created_since(&nodes, &[], 1_787_800_000, None, 50);
+        assert_eq!(whole.roots[0].root_id, None);
+        assert_eq!(whole.roots[0].descendants, 6);
+        assert_eq!(whole.count, 5);
+    }
+
+    #[test]
+    fn created_since_window_prefers_since_and_refuses_an_empty_window() {
+        let now = 1_788_000_000;
+        assert_eq!(created_since_window(now, None, None, None), Ok((now - 7 * 86_400, None)));
+        assert_eq!(created_since_window(now, Some(1), None, None), Ok((now - 86_400, None)));
+        assert_eq!(
+            created_since_window(now, Some(30), Some(1_787_000_000_000), None),
+            Ok((1_787_000_000, None)),
+            "an explicit start wins, and milliseconds are read as such"
+        );
+        assert!(created_since_window(now, Some(-1), None, None).is_err());
+        assert!(created_since_window(now, None, Some(1_787_000_000), Some(1_787_000_000)).is_err());
     }
 }
