@@ -65,8 +65,9 @@ enum Cmd {
         #[arg(long)]
         priority: Option<i32>,
         /// Node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block.
-        #[arg(long)]
-        layout: Option<String>,
+        /// `--layout` is accepted as an alias.
+        #[arg(long = "layout-mode", alias = "layout")]
+        layout_mode: Option<String>,
     },
     /// Move a node to a new parent.
     Move {
@@ -105,13 +106,18 @@ enum Cmd {
         #[arg(long)]
         expect_name: Option<String>,
     },
-    /// Edit a node's name and/or description.
+    /// Edit a node's name, description and/or type. Each field is its own
+    /// write. The node must be an id: target keys are refused.
     Edit {
         node_id: String,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// New node type: bullets | todo | h1 | h2 | h3 | code-block |
+        /// quote-block. `--layout` is accepted as an alias.
+        #[arg(long = "layout-mode", alias = "layout")]
+        layout_mode: Option<String>,
     },
     /// Toggle a node's native Workflowy completion state. Default is to mark
     /// complete; pass `--uncomplete` to revert. Mirrors the MCP `complete_node`
@@ -333,7 +339,12 @@ enum Cmd {
     /// Search for a target node by name and insert content under it.
     /// Mirrors MCP `smart_insert`.
     SmartInsert {
-        search_query: String,
+        /// Text to find the target by. Exactly one of this and `--target`.
+        search_query: Option<String>,
+        /// Insert under this node instead of searching: an id or a
+        /// Workflowy target key (inbox, today, YYYY-MM-DD, …).
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long)]
         content: Option<String>,
         #[arg(long, default_value_t = 3)]
@@ -473,19 +484,24 @@ enum Cmd {
         #[arg(long)]
         cross_scope_resolve: Option<bool>,
     },
-    /// Create a convention-based mirror of a canonical node under a
-    /// new parent. Mirrors MCP `create_mirror`. The mirror's name is
-    /// copied verbatim from the canonical, and its description carries
-    /// `mirror_of: <canonical_uuid>`. Workflowy's REST API does not
-    /// expose native mirror creation; this is the documented note
-    /// convention `audit_mirrors` already understands. Edits to the
-    /// canonical do NOT propagate to the mirror.
+    /// Mirror a canonical node under a new parent. Mirrors MCP
+    /// `create_mirror`. By default a NATIVE mirror (one node shown in two
+    /// places; it cannot drift; remove with `remove-mirror`). With
+    /// `--native false`, the note convention instead: a copy whose
+    /// description carries `mirror_of: <canonical_uuid>`, which
+    /// `audit-mirrors` classifies, and which does not follow later edits
+    /// to the canonical.
     CreateMirror {
         /// UUID or short hash of the canonical node to mirror.
         canonical_node_id: String,
-        /// UUID, short hash, or omitted for workspace root.
+        /// UUID, short hash, or omitted for workspace root (convention
+        /// mirrors only; a native mirror needs a real parent).
         #[arg(long = "to")]
         target_parent_id: Option<String>,
+        /// Create a native mirror (the default). `--native false` creates
+        /// the convention copy with a `mirror_of:` note instead.
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        native: bool,
         /// Placement among the new siblings: top | bottom | a 0-based index.
         #[arg(long, value_parser = parse_position_arg)]
         position: Option<Position>,
@@ -593,24 +609,28 @@ enum Cmd {
         #[arg(long, default_value_t = 500)]
         limit: usize,
     },
-    /// Create a NATIVE Workflowy mirror via the beta API (a real mirror
-    /// whose shared content stays in sync with its origin), as opposed to
-    /// the convention-based `create-mirror` (which duplicates a node and
-    /// writes a `mirror_of:` note). CLI-only and experimental: native
-    /// mirrors are BETA-ONLY — on the production account the created node
-    /// renders with an empty name and no mirror metadata until Workflowy
-    /// ships mirrors to production. Distinct mechanism from `audit-mirrors`
-    /// (which tracks the note convention).
+    /// DEPRECATED alias for `create-mirror` (whose default is now a native
+    /// mirror). Kept so 2.x scripts keep working; prints a deprecation
+    /// note on stderr and runs the same shared workflow.
     NativeMirrorCreate {
         /// UUID or short hash of the canonical (origin) node to mirror.
         canonical_node_id: String,
         /// UUID or short hash of the parent under which the mirror appears.
         #[arg(long = "to")]
         target_parent_id: String,
-        /// Position among siblings: "top" (default) or "bottom".
-        #[arg(long, default_value = "top")]
-        position: String,
+        /// Position among siblings: top (default) | bottom.
+        #[arg(long, value_parser = parse_position_arg, default_value = "top")]
+        position: Position,
     },
+    /// Remove a native mirror; its origin and any other mirrors survive.
+    /// Mirrors MCP `remove_mirror`.
+    RemoveMirror {
+        /// The mirror node's id (never the origin, never a target key).
+        mirror_id: String,
+    },
+    /// List the target keys Workflowy accepts in place of a node id (inbox,
+    /// today, …, and custom shortcuts). Mirrors MCP `list_targets`.
+    Targets,
 }
 
 #[tokio::main]
@@ -717,6 +737,8 @@ fn cmd_name(cmd: &Cmd) -> &'static str {
         Cmd::Reindex { .. } => "reindex",
         Cmd::ChangedSince { .. } => "changed-since",
         Cmd::NativeMirrorCreate { .. } => "native-mirror-create",
+        Cmd::RemoveMirror { .. } => "remove-mirror",
+        Cmd::Targets => "targets",
     }
 }
 
@@ -750,7 +772,7 @@ fn dry_run_line(cmd: &Cmd) -> Option<String> {
                 .map(|n| format!(" expect_name={:?}", n))
                 .unwrap_or_default()
         )),
-        Cmd::Edit { node_id, name, description } => Some(format!(
+        Cmd::Edit { node_id, name, description, .. } => Some(format!(
             "DRY-RUN edit node_id={} name={:?} description_len={}",
             node_id,
             name,
@@ -767,9 +789,10 @@ fn dry_run_line(cmd: &Cmd) -> Option<String> {
             position,
             content.as_deref().map(|c| c.lines().count()).unwrap_or(0),
         )),
-        Cmd::SmartInsert { search_query, content, .. } => Some(format!(
-            "DRY-RUN smart-insert query={:?} content_lines={}",
+        Cmd::SmartInsert { search_query, target, content, .. } => Some(format!(
+            "DRY-RUN smart-insert query={:?} target={:?} content_lines={}",
             search_query,
+            target,
             content.as_deref().map(|c| c.lines().count()).unwrap_or(0),
         )),
         Cmd::Duplicate { node_id, target_parent_id, .. } => Some(format!(
@@ -791,6 +814,10 @@ fn dry_run_line(cmd: &Cmd) -> Option<String> {
         Cmd::BatchCreate { input } => Some(format!(
             "DRY-RUN batch-create input={:?}",
             input,
+        )),
+        Cmd::RemoveMirror { mirror_id } => Some(format!(
+            "DRY-RUN remove-mirror mirror_id={}",
+            mirror_id,
         )),
         Cmd::Transaction { input } => Some(format!(
             "DRY-RUN transaction input={:?}",
@@ -874,22 +901,13 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             let children = client.get_children_with_propagation_retry(node_id).await?;
             println!("{}", serde_json::to_string_pretty(&children)?);
         }
-        Cmd::Create { name, description, parent, position, priority, layout } => {
+        Cmd::Create { name, description, parent, position, priority, layout_mode } => {
             let position = Position::resolve(*position, *priority)
                 .map_err(|e| format!("create: {}", e))?;
-            if let Some(lm) = layout.as_deref() {
-                if !workflowy_mcp_server::defaults::is_valid_layout_mode(lm) {
-                    return Err(format!(
-                        "invalid --layout '{}'; expected one of: {}",
-                        lm,
-                        workflowy_mcp_server::defaults::LAYOUT_MODES.join(", ")
-                    )
-                    .into());
-                }
-            }
+            check_layout_mode_arg(layout_mode.as_deref())?;
             let opts = workflowy_mcp_server::api::CreateNodeOpts {
                 position,
-                layout_mode: layout.clone(),
+                layout_mode: layout_mode.clone(),
             };
             let created = client
                 .create_node_with(name, description.as_deref(), parent.as_deref(), &opts, None, None)
@@ -907,6 +925,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             }
         }
         Cmd::Move { node_id, to, position, priority } => {
+            // The node moved must be an id; its new parent (`--to`) may be a
+            // target key the API resolves.
+            refuse_target_key("move", node_id)?;
             let position = Position::resolve(*position, *priority)
                 .map_err(|e| format!("move: {}", e))?;
             // `client.move_node` itself embeds the propagation-retry loop
@@ -926,6 +947,10 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             // default WorkflowContext (no cancel, no deadline) — single-
             // shot processes don't need either; the MCP wraps with its
             // tool_handler! cancel + bulk-budget deadline.
+            // Every listed node is moved: ids only, never a target key.
+            for n in nodes {
+                refuse_target_key("reorder", n)?;
+            }
             let ctx = workflowy_mcp_server::workflows::WorkflowContext::default();
             let (outcome, _footprint) =
                 workflowy_mcp_server::workflows::reorder_nodes_via_position(
@@ -963,6 +988,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             }
         }
         Cmd::Delete { node_id, expect_name } => {
+            refuse_target_key("delete", node_id)?;
             // Name-echo guard (host-coercion defence) — parity with MCP
             // `delete_node.expect_name`. Shared comparison helper so the
             // two surfaces cannot drift.
@@ -986,12 +1012,19 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 println!("Deleted {}", node_id);
             }
         }
-        Cmd::Edit { node_id, name, description } => {
-            if name.is_none() && description.is_none() {
-                return Err("edit requires at least one of --name or --description".into());
+        Cmd::Edit { node_id, name, description, layout_mode } => {
+            refuse_target_key("edit", node_id)?;
+            if name.is_none() && description.is_none() && layout_mode.is_none() {
+                return Err("edit requires at least one of --name, --description or --layout-mode".into());
             }
+            check_layout_mode_arg(layout_mode.as_deref())?;
             client
-                .edit_node_with_propagation_retry(node_id, name.as_deref(), description.as_deref())
+                .edit_node_with_propagation_retry(
+                    node_id,
+                    name.as_deref(),
+                    description.as_deref(),
+                    layout_mode.as_deref(),
+                )
                 .await?;
             if cli.json {
                 println!("{}", json!({ "ok": true, "node_id": node_id }));
@@ -1000,6 +1033,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             }
         }
         Cmd::Complete { node_id, uncomplete } => {
+            refuse_target_key("complete", node_id)?;
             let target_state = !*uncomplete;
             // Verified path (2026-09-14): the success line is printed only
             // when the node was observed in the requested state.
@@ -1774,30 +1808,39 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 std::process::exit(1);
             }
         }
-        Cmd::SmartInsert { search_query, content, depth, position } => {
-            // Find a single matching parent by name, then insert under it.
-            let needle = search_query.to_lowercase();
-            let controls = FetchControls::with_timeout(std::time::Duration::from_millis(
-                defaults::SUBTREE_FETCH_TIMEOUT_MS,
-            ));
-            let fetch = client
-                .get_subtree_with_controls(None, *depth, defaults::MAX_SUBTREE_NODES, controls)
-                .await?;
-            let matches: Vec<&_> = fetch.nodes.iter()
-                .filter(|n| n.name.to_lowercase().contains(&needle))
-                .collect();
-            if matches.is_empty() {
-                return Err(format!("smart-insert: no node found matching {:?}", search_query).into());
-            }
-            if matches.len() > 1 {
-                let options: Vec<_> = matches.iter().take(10).map(|n| json!({"id": n.id, "name": n.name})).collect();
-                return Err(format!(
-                    "smart-insert: {} candidates matched; rerun against a more specific query or use `wflow-do find ...` then `wflow-do insert ...`. Top matches: {}",
-                    matches.len(),
-                    serde_json::to_string(&options).unwrap_or_default(),
-                ).into());
-            }
-            let parent = matches[0];
+        Cmd::SmartInsert { search_query, target, content, depth, position } => {
+            // Either a direct target (an id or a target key, no search) or a
+            // search for a single matching parent by name.
+            let (parent_id, parent_name): (String, Option<String>) = match (search_query, target) {
+                (None, Some(t)) => (t.clone(), None),
+                (Some(q), None) => {
+                    let needle = q.to_lowercase();
+                    let controls = FetchControls::with_timeout(std::time::Duration::from_millis(
+                        defaults::SUBTREE_FETCH_TIMEOUT_MS,
+                    ));
+                    let fetch = client
+                        .get_subtree_with_controls(None, *depth, defaults::MAX_SUBTREE_NODES, controls)
+                        .await?;
+                    let matches: Vec<&_> = fetch.nodes.iter()
+                        .filter(|n| n.name.to_lowercase().contains(&needle))
+                        .collect();
+                    if matches.is_empty() {
+                        return Err(format!("smart-insert: no node found matching {:?}", q).into());
+                    }
+                    if matches.len() > 1 {
+                        let options: Vec<_> = matches.iter().take(10).map(|n| json!({"id": n.id, "name": n.name})).collect();
+                        return Err(format!(
+                            "smart-insert: {} candidates matched; rerun against a more specific query or use `wflow-do find ...` then `wflow-do insert ...`. Top matches: {}",
+                            matches.len(),
+                            serde_json::to_string(&options).unwrap_or_default(),
+                        ).into());
+                    }
+                    (matches[0].id.clone(), Some(matches[0].name.clone()))
+                }
+                _ => {
+                    return Err("smart-insert: pass exactly one of a search query or --target".into());
+                }
+            };
             let body = match content {
                 Some(s) => s.clone(),
                 None => {
@@ -1814,7 +1857,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             let (outcome, _footprint) =
                 workflowy_mcp_server::workflows::smart_insert_under_target(
                     &client,
-                    &parent.id,
+                    &parent_id,
                     &body,
                     *position,
                     &ctx,
@@ -1833,7 +1876,7 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "matched_parent": { "id": parent.id, "name": parent.name },
+                    "matched_parent": { "id": parent_id, "name": parent_name },
                     "created_count": created,
                     "outcome": outcome,
                 }))?
@@ -1911,6 +1954,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             if (operation == "add_tag" || operation == "remove_tag") && operation_tag.is_none() {
                 return Err("bulk-update: --operation-tag required for add_tag/remove_tag".into());
             }
+            if let Some(r) = root.as_deref() {
+                refuse_target_key("bulk-update --root", r)?;
+            }
             let controls = FetchControls::with_timeout(std::time::Duration::from_millis(
                 defaults::SUBTREE_FETCH_TIMEOUT_MS,
             ));
@@ -1964,6 +2010,9 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
         }
         Cmd::BulkTag { tag, nodes } => {
             let tag_clean = tag.trim_start_matches('#');
+            for id in nodes {
+                refuse_target_key("bulk-tag", id)?;
+            }
             let mut affected = 0usize;
             let mut already_tagged = 0usize;
             for id in nodes {
@@ -2155,6 +2204,10 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 Vec::with_capacity(raw_ops.len());
             for raw in &raw_ops {
                 let kind_str = raw["op"].as_str().ok_or("transaction: each op needs `op`")?;
+                // The node an op acts on is never a target key; parents may be.
+                if let Some(id) = raw["node_id"].as_str() {
+                    refuse_target_key("transaction", id)?;
+                }
                 ops.push(workflowy_mcp_server::workflows::TxnOp {
                     op: kind_str.to_string(),
                     node_id: raw["node_id"].as_str().map(str::to_string),
@@ -2367,9 +2420,21 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 );
             }
         }
-        Cmd::CreateMirror { canonical_node_id, target_parent_id, position, priority, pillar, dry_run } => {
+        Cmd::CreateMirror { canonical_node_id, target_parent_id, native, position, priority, pillar, dry_run } => {
             let position = Position::resolve(*position, *priority)
                 .map_err(|e| format!("create-mirror: {}", e))?;
+            if *native {
+                return run_native_mirror(
+                    &client,
+                    canonical_node_id,
+                    target_parent_id.as_deref(),
+                    position,
+                    pillar.as_deref(),
+                    *dry_run,
+                    cli.json,
+                )
+                .await;
+            }
             // The orchestration lives in `crate::workflows` so this
             // CLI and the MCP `create_mirror` tool share a single
             // source of truth. The CLI just translates the typed
@@ -2558,22 +2623,132 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             println!("{}", serde_json::to_string_pretty(&payload)?);
         }
         Cmd::NativeMirrorCreate { canonical_node_id, target_parent_id, position } => {
-            let resp = client
-                .create_native_mirror(canonical_node_id, target_parent_id, position)
-                .await?;
-            let payload = json!({
-                "mode": "native",
-                "item_id": resp.item_id,
-                "origin_id": resp.origin_id,
-                "position": position,
-                "caveat": "Native mirror created on the BETA API. On the production \
-                           account it renders as an empty-named node with no mirror \
-                           metadata until Workflowy ships mirrors to production. This is \
-                           a distinct mechanism from the `create-mirror` note convention \
-                           that `audit-mirrors` tracks.",
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            eprintln!("native-mirror-create is deprecated: use `create-mirror` (native is the default)");
+            return run_native_mirror(
+                &client,
+                canonical_node_id,
+                Some(target_parent_id.as_str()),
+                Some(*position),
+                None,
+                false,
+                cli.json,
+            )
+            .await;
         }
+        Cmd::RemoveMirror { mirror_id } => {
+            refuse_target_key("remove-mirror", mirror_id)?;
+            client.delete_native_mirror(mirror_id).await?;
+            if cli.json {
+                println!("{}", json!({ "ok": true, "mirror_id": mirror_id, "origin": "untouched" }));
+            } else {
+                println!("Removed native mirror {} (origin untouched)", mirror_id);
+            }
+        }
+        Cmd::Targets => {
+            let targets = client.list_targets().await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "count": targets.len(),
+                    "targets": targets,
+                    "also_accepted": ["YYYY", "YYYY-MM", "YYYY-MM-DD"],
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a Workflowy target key (`today`, `inbox`, a date) where the CLI
+/// names the node an operation destroys or changes. The API resolves a key
+/// wherever it takes a node id, so `wflow-do delete today` would delete
+/// today's journal; the MCP surface refuses the same through its id
+/// validator. Parents (`--to`, `--parent`, `--target`) are not guarded:
+/// there a key is the point.
+fn refuse_target_key(verb: &str, id: &str) -> Result<(), String> {
+    if defaults::is_workflowy_target_key(id) {
+        return Err(format!(
+            "{}: {:?} is a Workflowy target key, not a node id; a target key is accepted only as a \
+             parent or a read. Read its node id first (`wflow-do get {}`)",
+            verb, id, id
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a `--layout-mode` the API does not accept, before any write.
+fn check_layout_mode_arg(layout_mode: Option<&str>) -> Result<(), String> {
+    match layout_mode {
+        Some(lm) if !defaults::is_valid_layout_mode(lm) => Err(format!(
+            "invalid --layout-mode '{}'; expected one of: {}",
+            lm,
+            defaults::LAYOUT_MODES.join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The native half of `create-mirror` (and its deprecated alias): the same
+/// shared workflow and refusals as MCP `create_mirror(native=true)`.
+async fn run_native_mirror(
+    client: &WorkflowyClient,
+    canonical_node_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if dry_run {
+        let preview = workflowy_mcp_server::workflows::create_mirror_native_dry_run(
+            client,
+            canonical_node_id,
+            target_parent_id,
+            position,
+            pillar,
+        )
+        .await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "dry_run",
+                "mode": "native",
+                "canonical_id": preview.canonical_id,
+                "target_parent_id": preview.target_parent_id,
+                "position": preview.position,
+                "mirror_name": preview.mirror_name,
+            }))?
+        );
+        return Ok(());
+    }
+    let ctx = workflowy_mcp_server::workflows::WorkflowContext::default();
+    let (result, _footprint) = workflowy_mcp_server::workflows::create_mirror_native(
+        client,
+        canonical_node_id,
+        target_parent_id,
+        position,
+        pillar,
+        &ctx,
+    )
+    .await?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "mode": "native",
+                "mirror_id": result.mirror_id,
+                "origin_id": result.origin_id,
+                "target_parent_id": result.target_parent_id,
+                "position": result.position,
+            }))?
+        );
+    } else {
+        println!(
+            "Created native mirror {} of {} under {} ({})",
+            result.mirror_id, result.origin_id, result.target_parent_id, result.position
+        );
+        println!("{}", result.mirror_id);
     }
     Ok(())
 }
@@ -3102,6 +3277,8 @@ mod tests {
             ("export_subtree", "export"),
             ("audit_mirrors", "audit-mirrors"),
             ("create_mirror", "create-mirror"),
+            ("remove_mirror", "remove-mirror"),
+            ("list_targets", "targets"),
             ("review", "review"),
             ("health_check", "health-check"),
             ("workflowy_status", "status"),
@@ -3363,5 +3540,43 @@ mod tests {
         // Read-only verbs return None — --dry-run is a no-op for them.
         let read_only = Cli::try_parse_from(["wflow-do", "--dry-run", "status"]).unwrap();
         assert!(dry_run_line(&read_only.cmd).is_none());
+    }
+
+    #[test]
+    fn create_accepts_layout_as_an_alias_for_layout_mode() {
+        for flag in ["--layout-mode", "--layout"] {
+            let parsed = Cli::try_parse_from(["wflow-do", "create", "--name", "x", flag, "h2"])
+                .expect("layout flag parses");
+            match parsed.cmd {
+                Cmd::Create { layout_mode, .. } => assert_eq!(layout_mode.as_deref(), Some("h2")),
+                _ => panic!("expected Create"),
+            }
+        }
+    }
+
+    #[test]
+    fn create_mirror_is_native_unless_told_false() {
+        let native = |args: &[&str]| -> bool {
+            let mut argv = vec!["wflow-do", "create-mirror", "abc", "--to", "def"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv).expect("create-mirror parses").cmd {
+                Cmd::CreateMirror { native, .. } => native,
+                _ => panic!("expected CreateMirror"),
+            }
+        };
+        assert!(native(&[]), "native is the default");
+        assert!(native(&["--native"]), "a bare --native means true");
+        assert!(!native(&["--native", "false"]), "--native false selects the convention");
+    }
+
+    #[test]
+    fn refuse_target_key_refuses_keys_and_passes_ids() {
+        for key in ["today", "inbox", "calendar", "2026", "2026-12", "2026-12-04"] {
+            let err = refuse_target_key("delete", key).expect_err("a key must be refused");
+            assert!(err.contains("target key"), "{err}");
+        }
+        for id in ["11111111-2222-3333-4444-555555555555", "abcdef123456", "20261204"] {
+            refuse_target_key("delete", id).expect("an id must pass");
+        }
     }
 }

@@ -2,24 +2,40 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NodeData {
-    #[serde(alias = "layoutMode")]
+    #[serde(default, alias = "layoutMode", skip_serializing_if = "Option::is_none")]
     pub layout_mode: Option<String>,
-    /// Native-mirror linkage. Only populated by the BETA API
-    /// (`beta.workflowy.com`): a mirror node carries `origin_id` (the
-    /// canonical it reflects), a canonical carries `mirror_ids` (every node
-    /// mirroring it). Production reads strip this object entirely, so on the
-    /// production account it is always `None` — distinct from the
-    /// convention-based `mirror_of:`/`canonical_of:` note markers that the
-    /// `create_mirror` tool and `audit_mirrors` use. Added 2026-07-22.
+    /// Native-mirror linkage. A mirror node carries `origin_id` (the node it
+    /// shows); an origin carries `mirror_ids` (every mirror of it). Read on
+    /// PRODUCTION since native mirrors reached it (measured 2026-12-04: a
+    /// mirror's `GET /nodes/{id}` and its parent's listing both return the
+    /// origin's name and `data.mirror.origin_id`). Distinct from the
+    /// convention-based `mirror_of:` / `canonical_of:` note markers that
+    /// `create_mirror(native=false)` writes and `audit_mirrors` classifies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<MirrorLink>,
 }
 
-/// Native-mirror linkage carried under a node's `data.mirror` on the BETA
-/// API. Confirmed by a live round-trip 2026-07-22: a mirror node exposes
-/// `origin_id`; its canonical exposes `mirror_ids`.
+impl NodeData {
+    /// True when this node is a native mirror (it names an origin).
+    pub fn is_native_mirror(&self) -> bool {
+        self.mirror.as_ref().and_then(|m| m.origin_id.as_deref()).is_some()
+    }
+
+    /// True when this node is the origin of at least one native mirror.
+    pub fn has_native_mirrors(&self) -> bool {
+        self.mirror
+            .as_ref()
+            .and_then(|m| m.mirror_ids.as_ref())
+            .is_some_and(|ids| !ids.is_empty())
+    }
+}
+
+/// Native-mirror linkage carried under a node's `data.mirror`: a mirror
+/// node exposes `origin_id`, its origin exposes `mirror_ids`. Both fields
+/// are optional and serialise sparse, so a node with neither costs nothing
+/// on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MirrorLink {
     /// Present on a mirror node: the canonical (origin) it reflects.
@@ -30,9 +46,9 @@ pub struct MirrorLink {
     pub mirror_ids: Option<Vec<String>>,
 }
 
-/// Response from the BETA native-mirror-create endpoint
-/// (`POST /nodes/{id}/mirror`): the new mirror node's id plus the canonical
-/// it points at. Confirmed live 2026-07-22.
+/// Response from the native-mirror-create endpoint
+/// (`POST /nodes/{id}/mirror`, production since 2026-12): the new mirror
+/// node's id plus the origin it shows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateMirrorResponse {
     pub item_id: String,
@@ -415,6 +431,18 @@ pub struct RelatedNode {
     pub id: String,
     pub name: String,
     pub relevance: f64,
+}
+
+/// One entry of `GET /targets`: a key the API accepts in place of a node
+/// id, its type (`system` for inbox/today/…, `shortcut` for a user-defined
+/// key), and the display name of the node it resolves to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowyTarget {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub target_type: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

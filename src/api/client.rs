@@ -4,7 +4,7 @@
 use crate::config::{RetryConfig, RateLimitConfig};
 use crate::defaults;
 use crate::error::{Result, WorkflowyError};
-use crate::types::{CompletionOutcome, CreatedNode, Position, WorkflowyNode};
+use crate::types::{CompletionOutcome, CreateMirrorResponse, CreatedNode, Position, WorkflowyNode, WorkflowyTarget};
 use crate::utils::{CancelGuard, RateLimiter};
 use futures::stream::StreamExt;
 use reqwest::Client;
@@ -453,15 +453,26 @@ impl WorkflowyClient {
 
     /// Drop the children listings a mutation can affect, from the single
     /// write funnel. `/nodes` (create) → the target parent's listing (root
-    /// when absent); `/nodes/{id}` (edit/complete/delete/move) → the node's
-    /// own listing, the listing displaying it, and — for a move — the new
-    /// parent's listing from the body.
+    /// when absent); `/nodes/{id}[/verb]` (edit, complete, delete, move,
+    /// mirror) → the node's own listing, the listing displaying it, and —
+    /// for a move or a mirror — the new parent's listing from the body.
+    ///
+    /// The id is the path segment after `/nodes/`, up to the next `/`.
+    /// Until 2026-12-04 this took the whole remainder, so a move
+    /// (`/nodes/{id}/move`) invalidated the non-existent key `{id}/move` and
+    /// left the moved node's old listing cached. A parent that is a target
+    /// key (`today`, `inbox`) clears every listing: the API resolved it to a
+    /// node id this process never sees, and that is the listing that changed.
     fn invalidate_listings_for_write(&self, endpoint: &str, body: Option<&serde_json::Value>) {
         let Some(cache) = &self.node_cache else { return };
-        if let Some(id) = endpoint.strip_prefix("/nodes/") {
-            cache.invalidate_node(id);
+        if let Some(rest) = endpoint.strip_prefix("/nodes/") {
+            let id = rest.split('/').next().unwrap_or(rest);
+            if !id.is_empty() {
+                cache.invalidate_node(id);
+            }
         }
         match body.and_then(|b| b.get("parent_id")).and_then(|v| v.as_str()) {
+            Some(pid) if defaults::is_workflowy_target_key(pid) => cache.clear_listings(),
             Some(pid) => cache.invalidate_listing(pid),
             None if endpoint == "/nodes" => cache.invalidate_listing(""),
             None => {}
@@ -774,79 +785,69 @@ impl WorkflowyClient {
         Ok(parsed.nodes.unwrap_or_default())
     }
 
-    /// Base URL for BETA-only operations (native mirrors). The native-mirror
-    /// endpoints and the `data.mirror` linkage are only coherent on
-    /// `beta.workflowy.com`; production strips them. We derive the beta host
-    /// from the configured base by swapping `workflowy.com` → `beta.workflowy.com`
-    /// so a wiremock test (whose base is a localhost URL, no host swap) still
-    /// targets its own mock, and an already-beta configuration is left as-is.
-    fn beta_base(&self) -> String {
-        if self.base_url.contains("://workflowy.com") {
-            self.base_url
-                .replacen("://workflowy.com", "://beta.workflowy.com", 1)
-        } else {
-            self.base_url.clone()
-        }
-    }
-
-    /// Create a NATIVE Workflowy mirror via the beta API
-    /// (`POST {beta}/nodes/{node_id}/mirror`). Unlike the convention-based
-    /// `create_mirror` tool (which duplicates a node and writes a `mirror_of:`
-    /// note), this creates a real mirror: editing the shared content updates
-    /// the origin and every other mirror. BETA-ONLY — on the production
-    /// account the resulting node renders with an empty name and no mirror
-    /// metadata until Workflowy ships mirrors to production. Bypasses the
-    /// rate limiter and retry loop (a single deliberate write); the caller
-    /// owns the decision to issue it.
+    /// Create a NATIVE mirror of `node_id` under `parent_id`:
+    /// `POST /nodes/{node_id}/mirror {parent_id, position}` →
+    /// `{item_id, origin_id}`. A real mirror, the same node shown in two
+    /// places: an edit through either changes both. Production since
+    /// 2026-12 (measured 2026-12-04: create, read-back of the origin's name
+    /// and `data.mirror.origin_id` through the mirror, an edit through the
+    /// mirror landing on the origin, and removal leaving the origin intact).
+    ///
+    /// Per the API reference, `parent_id` must be a full node id (no target
+    /// keys) and `position` is `top` or `bottom`; the shared workflow
+    /// [`crate::workflows::create_mirror_native`] enforces both before this
+    /// is called. Routed through the standard rate-limited request funnel,
+    /// which also invalidates the parent's cached listing pre-send.
     pub async fn create_native_mirror(
         &self,
         node_id: &str,
         parent_id: &str,
-        position: &str,
-    ) -> Result<crate::types::CreateMirrorResponse> {
-        // node_id is a UUID / short hash (hex + hyphen) — URL-safe, no encoding needed.
-        let url = format!("{}/nodes/{}/mirror", self.beta_base(), node_id);
-        let body = json!({ "parent_id": parent_id, "position": position });
-        let response = self
-            .http_client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .json(&body)
-            .send()
-            .await
-            .map_err(WorkflowyError::HttpError)?;
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(WorkflowyError::api_error(status.as_u16(), error_text));
+        position: Option<Position>,
+    ) -> Result<CreateMirrorResponse> {
+        let endpoint = format!("/nodes/{}/mirror", node_id);
+        let mut body = json!({ "parent_id": parent_id });
+        if let Some(pos) = position {
+            body["position"] = pos.to_wire();
         }
-        response.json().await.map_err(WorkflowyError::HttpError)
+        let deadline = Instant::now() + Duration::from_millis(defaults::WRITE_NODE_TIMEOUT_MS);
+        let response: serde_json::Value = self
+            .request_cancellable("POST", &endpoint, Some(body), None, Some(deadline))
+            .await?;
+        serde_json::from_value(response.clone()).map_err(|e| WorkflowyError::ParseError {
+            reason: format!(
+                "native mirror create returned no item_id/origin_id: {} ({})",
+                response, e
+            ),
+        })
     }
 
-    /// Remove a native mirror via the beta API
-    /// (`DELETE {beta}/nodes/{mirror_id}/mirror`). Removes the mirror root
-    /// only; the canonical and other mirrors are untouched. BETA-ONLY.
+    /// Remove a native mirror: `DELETE /nodes/{mirror_id}/mirror`. Removes
+    /// that mirror only; the origin and every other mirror survive
+    /// (measured 2026-12-04). This, not `delete_node`, is how a mirror goes:
+    /// the API refuses to delete a node that has mirrors.
     pub async fn delete_native_mirror(&self, mirror_id: &str) -> Result<()> {
-        let url = format!("{}/nodes/{}/mirror", self.beta_base(), mirror_id);
-        let response = self
-            .http_client
-            .delete(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .send()
-            .await
-            .map_err(WorkflowyError::HttpError)?;
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(WorkflowyError::api_error(status.as_u16(), error_text));
-        }
+        let endpoint = format!("/nodes/{}/mirror", mirror_id);
+        let deadline = Instant::now() + Duration::from_millis(defaults::WRITE_NODE_TIMEOUT_MS);
+        let _: serde_json::Value = self
+            .request_cancellable("DELETE", &endpoint, None, None, Some(deadline))
+            .await?;
         Ok(())
+    }
+
+    /// `GET /targets`: the keys the API accepts in place of a node id — the
+    /// system targets (`inbox`, `today`, `tomorrow`, `next_week`,
+    /// `calendar`) and the account's own shortcut keys, each with the name
+    /// of the node it resolves to. Calendar literals (`YYYY`, `YYYY-MM`,
+    /// `YYYY-MM-DD`) are accepted too but are not listed.
+    pub async fn list_targets(&self) -> Result<Vec<WorkflowyTarget>> {
+        let deadline = Instant::now() + Duration::from_millis(defaults::WRITE_NODE_TIMEOUT_MS);
+        let response: serde_json::Value = self
+            .request_cancellable("GET", "/targets", None, None, Some(deadline))
+            .await?;
+        let targets = response.get("targets").cloned().unwrap_or_else(|| json!([]));
+        serde_json::from_value(targets).map_err(|e| WorkflowyError::ParseError {
+            reason: format!("Failed to parse targets: {}", e),
+        })
     }
 
     /// Get a single node by ID
@@ -963,7 +964,12 @@ impl WorkflowyClient {
         // collapses repeated/overlapping reads within the TTL to zero API
         // calls. Writes invalidate pre-send via the request funnel, so a
         // hit can never predate an in-process mutation.
-        if let Some(cache) = &self.node_cache {
+        // A target key (`today`, `inbox`) is not cached: `today` names a
+        // different node after midnight, and a write under the resolved
+        // node invalidates that node's id, not the key.
+        let is_target = defaults::is_workflowy_target_key(node_id);
+        let cache = self.node_cache.as_ref().filter(|_| !is_target);
+        if let Some(cache) = cache {
             if let Some(hit) = cache.children_listing(node_id) {
                 debug!(parent_id = %node_id, "children listing served from cache");
                 return Ok(hit);
@@ -976,14 +982,18 @@ impl WorkflowyClient {
         ).map_err(|e| WorkflowyError::ParseError {
             reason: format!("Failed to parse children: {}", e),
         })?;
-        // API returns parent_id as null; set it so client-side tree utilities work
-        for child in &mut children {
-            if child.parent_id.is_none() {
-                child.parent_id = Some(node_id.to_string());
+        // API returns parent_id as null; set it so client-side tree utilities
+        // work. Not for a target key: it is not a node id, and stamping it
+        // would put `today` into the name index's parent chain.
+        if !is_target {
+            for child in &mut children {
+                if child.parent_id.is_none() {
+                    child.parent_id = Some(node_id.to_string());
+                }
             }
         }
         Self::sort_children_by_priority(&mut children);
-        if let Some(cache) = &self.node_cache {
+        if let Some(cache) = cache {
             cache.insert_children_listing(node_id, &children);
         }
         Ok(children)
@@ -1603,35 +1613,41 @@ impl WorkflowyClient {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<()> {
+        self.edit_node_fields(node_id, name, description, None).await
+    }
+
+    /// [`Self::edit_node`] plus the native `layoutMode` field. Each supplied
+    /// field goes in its own `POST /nodes/{id}`, name first, then note, then
+    /// layout, so one field's failure cannot roll back another (the
+    /// split-payload rule, extended to the third field). All share one
+    /// deadline so a flaky upstream cannot multiply the wall-clock budget.
+    /// An empty patch is refused before any request.
+    pub async fn edit_node_fields(
+        &self,
+        node_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        layout_mode: Option<&str>,
+    ) -> Result<()> {
+        let fields: Vec<(&str, &str)> = [("name", name), ("note", description), ("layoutMode", layout_mode)]
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect();
+        if fields.is_empty() {
+            return Err(WorkflowyError::InvalidInput {
+                reason: "edit needs at least one of name, description or layout_mode".to_string(),
+            });
+        }
         let endpoint = format!("/nodes/{}", node_id);
-        // Single deadline for the whole logical edit — split-payload writes
-        // share it so a flaky upstream can't double the wall-clock budget.
         let deadline = Instant::now() + Duration::from_millis(defaults::EDIT_NODE_TIMEOUT_MS);
-
-        if name.is_some() && description.is_some() {
-            // Split: name first, then description. Both must succeed.
-            let name_body = json!({ "name": name.unwrap() });
+        for (key, value) in fields {
+            let mut body = serde_json::Map::new();
+            body.insert(key.to_string(), json!(value));
+            let body = serde_json::Value::Object(body);
             let _: serde_json::Value = self
-                .request_cancellable("POST", &endpoint, Some(name_body), None, Some(deadline))
+                .request_cancellable("POST", &endpoint, Some(body), None, Some(deadline))
                 .await?;
-            let desc_body = json!({ "note": description.unwrap() });
-            let _: serde_json::Value = self
-                .request_cancellable("POST", &endpoint, Some(desc_body), None, Some(deadline))
-                .await?;
-            return Ok(());
         }
-
-        // Single-field update: combined payload is safe.
-        let mut body = json!({});
-        if let Some(n) = name {
-            body["name"] = json!(n);
-        }
-        if let Some(d) = description {
-            body["note"] = json!(d);
-        }
-        let _: serde_json::Value = self
-            .request_cancellable("POST", &endpoint, Some(body), None, Some(deadline))
-            .await?;
         Ok(())
     }
 
@@ -1782,11 +1798,12 @@ impl WorkflowyClient {
         node_id: &str,
         name: Option<&str>,
         description: Option<&str>,
+        layout_mode: Option<&str>,
     ) -> Result<()> {
         const MAX_PROP_RETRIES: u32 = 3;
         let mut attempt: u32 = 0;
         loop {
-            match self.edit_node(node_id, name, description).await {
+            match self.edit_node_fields(node_id, name, description, layout_mode).await {
                 Ok(()) => return Ok(()),
                 Err(e) if is_404_like(&e) && attempt + 1 < MAX_PROP_RETRIES => {
                     let delay_ms = 200u64 * (1u64 << attempt);
@@ -3369,6 +3386,40 @@ mod tests {
             }
         }
 
+        /// `layoutMode` on an edit goes in its own POST, like name and
+        /// note, so changing a node's type cannot clobber its text.
+        #[tokio::test]
+        async fn edit_node_fields_sends_layout_mode_in_its_own_post() {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/nodes/[^/]+$"))
+                .and(body_partial_json(json!({"layoutMode": "h2"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^/nodes/[^/]+$"))
+                .and(body_partial_json(json!({"name": "n"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            let client = mock_client(&mock).await;
+            client
+                .edit_node_fields("00000000-0000-0000-0000-000000000001", Some("n"), None, Some("h2"))
+                .await
+                .expect("both fields reach the mock");
+            for req in mock.received_requests().await.unwrap_or_default() {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body.as_object().map(|o| o.len()), Some(1), "one field per POST: {body}");
+            }
+            let empty = client
+                .edit_node_fields("00000000-0000-0000-0000-000000000001", None, None, None)
+                .await;
+            assert!(matches!(empty, Err(WorkflowyError::InvalidInput { .. })));
+        }
+
         #[tokio::test]
         async fn create_node_sends_description_as_note() {
             let mock = MockServer::start().await;
@@ -3643,7 +3694,7 @@ mod tests {
                 .await;
 
             let resp = client(&mock)
-                .create_native_mirror("canon-1", "parent-1", "top")
+                .create_native_mirror("canon-1", "parent-1", Some(Position::Top))
                 .await
                 .expect("native mirror create must parse");
             assert_eq!(resp.item_id, "mirror-9");
@@ -3651,7 +3702,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn delete_native_mirror_hits_the_beta_mirror_endpoint() {
+        async fn delete_native_mirror_hits_the_mirror_endpoint() {
             let mock = MockServer::start().await;
             Mock::given(method("DELETE"))
                 .and(path("/nodes/mirror-9/mirror"))
@@ -3665,29 +3716,105 @@ mod tests {
                 .expect("native mirror delete must succeed");
         }
 
+        /// Native mirrors reached production (measured 2026-12-04), so the
+        /// client no longer swaps in a beta host: every mirror call goes
+        /// through the configured base and the ordinary request funnel
+        /// (rate limiter, retry, listing invalidation). A beta host string
+        /// in production code would send a production account's writes to
+        /// a different backend.
         #[test]
-        fn beta_base_swaps_production_host_only() {
-            let retry = RetryConfig::default();
-            let rate = RateLimitConfig::default();
-            // Production base → beta host.
-            let prod = WorkflowyClient::new_with_configs(
-                "https://workflowy.com/api/v1".to_string(),
-                "k".to_string(),
-                RetryConfig { ..retry },
-                RateLimitConfig { ..rate },
-            )
-            .unwrap();
-            assert_eq!(prod.beta_base(), "https://beta.workflowy.com/api/v1");
-            // A non-production base (a mock / already-beta) is left as-is, so
-            // wiremock tests hit their own host.
-            let local = WorkflowyClient::new_with_configs(
-                "http://127.0.0.1:8080".to_string(),
-                "k".to_string(),
-                RetryConfig::default(),
-                RateLimitConfig::default(),
-            )
-            .unwrap();
-            assert_eq!(local.beta_base(), "http://127.0.0.1:8080");
+        fn no_request_targets_a_beta_host() {
+            let src = include_str!("client.rs");
+            let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+            assert!(
+                !production.contains("beta.workflowy.com") && !production.contains("fn beta_base"),
+                "client.rs production code must not route any request to the beta host"
+            );
+        }
+
+        /// `GET /targets` parses into typed entries, `type` mapped to
+        /// `target_type`.
+        #[tokio::test]
+        async fn list_targets_parses_system_and_shortcut_entries() {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/targets"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"targets": [
+                    {"key": "inbox", "type": "system", "name": "Inbox"},
+                    {"key": "work", "type": "shortcut", "name": "Work"}
+                ]})))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            let targets = client(&mock).list_targets().await.expect("targets parse");
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0].key, "inbox");
+            assert_eq!(targets[0].target_type, "system");
+            assert_eq!(targets[1].target_type, "shortcut");
+            assert_eq!(targets[1].name, "Work");
+        }
+
+        fn cached_client(mock: &MockServer) -> (WorkflowyClient, Arc<crate::utils::cache::NodeCache>) {
+            let cache = Arc::new(crate::utils::cache::NodeCache::new(100));
+            (client(mock).with_node_cache(cache.clone()), cache)
+        }
+
+        /// A move is `POST /nodes/{id}/move`. The funnel used to take
+        /// everything after `/nodes/` as the id, so it invalidated the key
+        /// `{id}/move` and the moved node's old listing stayed cached for
+        /// the TTL: a list_children straight after a move still showed the
+        /// node under its old parent.
+        #[tokio::test]
+        async fn a_move_invalidates_the_moved_nodes_old_listing() {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/nodes"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"nodes": [
+                    {"id": "n1", "name": "moved"}
+                ]})))
+                .expect(2)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/nodes/n1/move"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .mount(&mock)
+                .await;
+            let (c, _cache) = cached_client(&mock);
+            c.get_children("old-parent").await.unwrap();
+            c.move_node("n1", "new-parent", Some(Position::Top)).await.unwrap();
+            // The listing that displayed n1 must be re-read (expect(2)).
+            c.get_children("old-parent").await.unwrap();
+        }
+
+        /// A target key is never served from or written to the listing
+        /// cache (`today` names another node after midnight), and a write
+        /// under a target key clears every listing, since the one that
+        /// changed is keyed by an id this process never sees.
+        #[tokio::test]
+        async fn target_key_listings_are_live_and_target_writes_clear_listings() {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/nodes"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"nodes": [
+                    {"id": "c1", "name": "child"}
+                ]})))
+                .expect(4)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/nodes"))
+                .respond_with(ResponseTemplate::new(200)
+                    .set_body_json(json!({"item_id": "new-1"})))
+                .mount(&mock)
+                .await;
+            let (c, _cache) = cached_client(&mock);
+            let today = c.get_children("today").await.unwrap();
+            assert_eq!(today[0].parent_id, None, "a target key is not a parent id");
+            c.get_children("today").await.unwrap(); // live again: 2 reads
+            c.get_children("real-parent").await.unwrap(); // cached after this: 3 reads
+            c.create_node("x", None, Some("today"), None).await.unwrap();
+            c.get_children("real-parent").await.unwrap(); // cleared, re-read: 4
         }
     }
 }

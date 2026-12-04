@@ -99,7 +99,7 @@ fn ok_semantics(tool: &str) -> &'static str {
             "returned_id"
         }
         "edit_node" | "move_node" | "delete_node" | "reorder_nodes" | "bulk_update" | "bulk_tag"
-        | "transaction" => "http_accepted",
+        | "transaction" | "remove_mirror" => "http_accepted",
         _ => "response_read",
     }
 }
@@ -308,6 +308,32 @@ fn placement_param(
 ) -> Result<Option<Position>, McpError> {
     Position::resolve(position, deprecated_priority)
         .map_err(|msg| tool_invalid_params(operation, node_id, msg))
+}
+
+/// Refuse a `layout_mode` the API does not accept, before any write.
+/// Shared by create_node, batch_create_nodes and edit_node.
+fn check_layout_mode(operation: &str, node_id: Option<&str>, layout_mode: Option<&str>) -> Result<(), McpError> {
+    match layout_mode {
+        Some(lm) if !defaults::is_valid_layout_mode(lm) => Err(tool_invalid_params(
+            operation,
+            node_id,
+            format!(
+                "invalid layout_mode '{}'; expected one of: {}",
+                lm,
+                defaults::LAYOUT_MODES.join(", ")
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The parent to record in the name index for a node created under
+/// `parent`: a target key is where the caller pointed, not a node id, so it
+/// is left out rather than planted as a dangling link in the parent chain.
+fn index_parent(parent: Option<&str>) -> Option<String> {
+    parent
+        .filter(|p| !defaults::is_workflowy_target_key(p))
+        .map(str::to_string)
 }
 
 fn tool_invalid_params(operation: &str, node_id: Option<&str>, msg: impl Into<String>) -> McpError {
@@ -637,6 +663,27 @@ fn op_err_summary(result: &CallToolResult) -> String {
 /// [`WorkflowyMcpServer::resolve_node_ref`] instead.
 fn check_node_id(id: impl AsRef<str>) -> Result<(), McpError> {
     let id_ref = id.as_ref();
+    // A target key reaching the id validator is in a position that takes
+    // node ids only: the node a tool deletes, edits, completes, moves or
+    // un-mirrors, or a scope. Refused by name, and BEFORE the short-hash
+    // check, because a calendar literal such as `2026-12-04` strips to eight
+    // hex digits and would otherwise pass as a doc-prefix short hash.
+    // Parent positions admit keys through `resolve_parent_ref`, which never
+    // reaches this line for one. Pinned by
+    // `destructive_targets_never_accept_target_keys`.
+    if defaults::is_workflowy_target_key(id_ref) {
+        // Same bare form as the id refusal below: this helper does not
+        // know the operation name (allow-listed in
+        // `handler_body_validation_uses_structured_envelope_not_bare_invalid_params`).
+        let e = format!(
+            "`{id_ref}` is a Workflowy target key, which is accepted only where a parent is \
+             expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, \
+             move_node new_parent_id, transaction parents, duplicate/template target_parent_id) \
+             and by the read-only get_node and list_children. Here a node id is required: \
+             read the key's node with get_node and pass its id"
+        );
+        return Err(McpError::invalid_params(e.to_string(), None));
+    }
     if is_short_hash(id_ref) {
         // A short hash on its own is fine at the validator boundary; the
         // resolver inside the handler will turn it into a full UUID.
@@ -1295,6 +1342,72 @@ impl WorkflowyMcpServer {
     async fn validate_and_resolve(&self, raw: &str) -> Result<String, McpError> {
         check_node_id(raw)?;
         self.resolve_node_ref(raw).await
+    }
+
+    /// [`Self::validate_and_resolve`] for a PARENT-position or read-only
+    /// reference, which may also be a Workflowy target key (`inbox`,
+    /// `today`, `2026-12-04`; see [`crate::defaults::is_workflowy_target_key`]).
+    /// A target key passes through verbatim and the API resolves it.
+    /// Custom shortcut keys cannot be recognised statically and still go
+    /// through the id validator; `list_targets` names them.
+    ///
+    /// The ONE route by which a target key enters a handler, and never used
+    /// for a destructive target (the node to delete, edit, complete, move
+    /// or un-mirror, or a bulk scope): there, `today` resolving to today's
+    /// journal would turn a placeholder slip into an irreversible write.
+    /// Pinned by `destructive_targets_never_accept_target_keys`.
+    async fn resolve_parent_ref(&self, raw: &str) -> Result<String, McpError> {
+        if defaults::is_workflowy_target_key(raw) {
+            return Ok(raw.to_string());
+        }
+        self.validate_and_resolve(raw).await
+    }
+
+    /// The insert half of `smart_insert`, shared by its search path and its
+    /// `target_id` path: run the shared workflow under `target_id` and build
+    /// the response payload (without the walk's truncation envelope, which
+    /// only the search path has).
+    async fn smart_insert_payload(
+        &self,
+        target_id: &str,
+        target_name: Option<&str>,
+        content: &str,
+        placement: Position,
+    ) -> Result<serde_json::Value, McpError> {
+        // Delegate to the shared workflow, which respects 2-space-indented
+        // hierarchy. Pre-2026-05-04 this handler inserted lines flat (no
+        // indent awareness) while the CLI respected indentation; aligning
+        // both surfaces on `insert_content_via_indented` collapses the
+        // divergence.
+        let cancel_guard = self.cancel_registry.guard();
+        let total_budget = Duration::from_millis(self.bulk_budget_ms);
+        let overall_deadline = Instant::now() + total_budget;
+        let ctx = crate::workflows::WorkflowContext::new(Some(&cancel_guard), Some(overall_deadline));
+        // Pre-call invalidation of the target's listing, as every write does.
+        self.invalidate_for_mutation(&[target_id]);
+        let (outcome, footprint) = crate::workflows::smart_insert_under_target(
+            &self.client,
+            target_id,
+            content,
+            placement,
+            &ctx,
+        )
+        .await
+        .map_err(|e| workflow_error_to_mcp("smart_insert", Some(target_id), e))?;
+        self.apply_footprint(&footprint);
+        let created_count = match &outcome {
+            crate::workflows::InsertContentOutcome::Complete { created_count, .. } => *created_count,
+            crate::workflows::InsertContentOutcome::Partial { created_count, .. } => *created_count,
+        };
+        let shown = target_name.unwrap_or(target_id);
+        Ok(json!({
+            "success": true,
+            "created_count": created_count,
+            "scope_resolved": scope_resolved_label(Some(target_id)),
+            "outcome": serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null),
+            "target": { "id": target_id, "name": target_name },
+            "message": format!("Inserted {} node(s) under '{}'", created_count, shown)
+        }))
     }
 
     /// Invalidate cache + name-index entries for a set of node IDs.
@@ -2017,7 +2130,9 @@ impl WorkflowyMcpServer {
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "get_node", ToolKind::Read, params, {
         info!(node_id = %params.node_id, "Getting node");
-        let resolved = self.validate_and_resolve(&params.node_id).await?;
+        // Read-only, so a target key (`today`, `inbox`) is accepted and the
+        // API resolves it.
+        let resolved = self.resolve_parent_ref(&params.node_id).await?;
 
         // Fetch the node and its direct children in parallel — they are
         // independent API calls, and previously `get_node` returned an empty
@@ -2091,7 +2206,7 @@ impl WorkflowyMcpServer {
         let resolved_parent = if params.parent_id.is_empty() {
             None
         } else {
-            Some(self.validate_and_resolve(&params.parent_id).await?)
+            Some(self.resolve_parent_ref(&params.parent_id).await?)
         };
 
         // Best-effort idempotency (2026-06-17): if the caller supplied a key
@@ -2135,19 +2250,7 @@ impl WorkflowyMcpServer {
         // Validate the optional layout mode BEFORE any cache invalidation or
         // write — a bad param must leave no side effect (same discipline as the
         // expect_name precondition).
-        if let Some(lm) = params.layout.as_deref() {
-            if !crate::defaults::is_valid_layout_mode(lm) {
-                return Err(tool_invalid_params(
-                    "create_node",
-                    resolved_parent.as_deref(),
-                    &format!(
-                        "invalid layout '{}'; expected one of: {}",
-                        lm,
-                        crate::defaults::LAYOUT_MODES.join(", ")
-                    ),
-                ));
-            }
-        }
+        check_layout_mode("create_node", resolved_parent.as_deref(), params.layout_mode.as_deref())?;
 
         // Pre-call invalidation: the parent's children listing must be
         // refreshed whether the create succeeds or the wrapper fires
@@ -2159,7 +2262,7 @@ impl WorkflowyMcpServer {
 
         let opts = crate::api::CreateNodeOpts {
             position,
-            layout_mode: params.layout.clone(),
+            layout_mode: params.layout_mode.clone(),
         };
         match self
             .client
@@ -2193,7 +2296,7 @@ impl WorkflowyMcpServer {
                     id: created.id.clone(),
                     name: params.name.clone(),
                     description: params.description.clone(),
-                    parent_id: resolved_parent.clone(),
+                    parent_id: index_parent(resolved_parent.as_deref()),
                     ..Default::default()
                 }]);
                 // Record the idempotency key only on a confirmed success, so a
@@ -2215,7 +2318,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Edit an existing Workflowy node's name or description. At least one of name/description must be provided.")]
+    #[tool(description = "Edit an existing Workflowy node's name, description and/or type (`layout_mode`: bullets | todo | h1 | h2 | h3 | code-block | quote-block). At least one must be provided; each goes in its own write so one cannot clobber another. node_id must be a node id: target keys are refused here.")]
     async fn edit_node(
         &self,
         Parameters(params): Parameters<EditNodeParams>,
@@ -2227,20 +2330,26 @@ impl WorkflowyMcpServer {
         // Reject no-op edits at the boundary: the Workflowy API happily
         // accepts an empty PATCH body and returns success, which would mask
         // caller bugs where a field was dropped somewhere upstream.
-        if params.name.is_none() && params.description.is_none() {
+        if params.name.is_none() && params.description.is_none() && params.layout_mode.is_none() {
             return Err(tool_invalid_params(
                 "edit_node",
                 Some(&resolved),
-                "edit_node requires at least one of `name` or `description`",
+                "edit_node requires at least one of `name`, `description` or `layout_mode`",
             ));
         }
+        check_layout_mode("edit_node", Some(&resolved), params.layout_mode.as_deref())?;
 
         // Pre-call invalidation — see invalidate_for_mutation docs.
         self.invalidate_for_mutation(&[&resolved]);
 
         match self
             .client
-            .edit_node_with_propagation_retry(&resolved, params.name.as_deref(), params.description.as_deref())
+            .edit_node_with_propagation_retry(
+                &resolved,
+                params.name.as_deref(),
+                params.description.as_deref(),
+                params.layout_mode.as_deref(),
+            )
             .await
         {
             Ok(_) => {
@@ -2355,8 +2464,10 @@ impl WorkflowyMcpServer {
         tool_handler!(self, "move_node", ToolKind::Write, params, {
         info!(node_id = %params.node_id, new_parent = %params.new_parent_id, "Moving node");
         let position = placement_param("move_node", None, params.position, params.priority)?;
+        // The node being moved is a destructive target: ids only. Its new
+        // parent may be a target key the API resolves.
         let resolved_node = self.validate_and_resolve(&params.node_id).await?;
-        let resolved_parent = self.validate_and_resolve(&params.new_parent_id).await?;
+        let resolved_parent = self.resolve_parent_ref(&params.new_parent_id).await?;
 
         // Capture the current parent before the move so we can invalidate its
         // children listing afterwards. A failed pre-read is not fatal — the
@@ -2415,9 +2526,8 @@ impl WorkflowyMcpServer {
         // below names it explicitly.
         let resolved: Option<String> = match params.node_id.as_deref() {
             None | Some("") => None,
-            Some(id) => {
-                Some(self.validate_and_resolve(id).await?)
-            }
+            // Read-only: a target key is accepted (see resolve_parent_ref).
+            Some(id) => Some(self.resolve_parent_ref(id).await?),
         };
         info!(node_id = ?resolved, "Getting children");
 
@@ -2582,7 +2692,7 @@ impl WorkflowyMcpServer {
         let resolved_parent: Option<String> = if params.parent_id.is_empty() {
             None
         } else {
-            Some(self.validate_and_resolve(&params.parent_id).await?)
+            Some(self.resolve_parent_ref(&params.parent_id).await?)
         };
         info!(parent_id = ?resolved_parent, "Inserting content");
         let parent_label: String = resolved_parent
@@ -2940,16 +3050,35 @@ impl WorkflowyMcpServer {
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "smart_insert", ToolKind::Walk, params, {
         let max_depth = params.max_depth.unwrap_or(3);
-        info!(query = %params.search_query, max_depth, "Smart insert");
+        let placement = params.position.unwrap_or(Position::Bottom);
 
         let content = params.content.trim();
         if content.is_empty() {
             return Err(tool_invalid_params("smart_insert", None, "Content cannot be empty"));
         }
+        let search_query = match (params.search_query.as_deref(), params.target_id.as_ref()) {
+            (Some(q), None) => q.to_string(),
+            (None, Some(raw)) => {
+                // Direct path: no search, no walk. A target key is a parent
+                // position, so `today` / `inbox` are accepted.
+                let target = self.resolve_parent_ref(raw).await?;
+                info!(target = %target, "Smart insert (direct target)");
+                let payload = self.smart_insert_payload(&target, None, content, placement).await?;
+                return Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]));
+            }
+            _ => {
+                return Err(tool_invalid_params(
+                    "smart_insert",
+                    None,
+                    "pass exactly one of `search_query` (find the target by text) or `target_id` (a node id or target key)",
+                ))
+            }
+        };
+        info!(query = %search_query, max_depth, "Smart insert");
 
         match self.walk_subtree(None, max_depth).await {
             Ok(SubtreeFetch { nodes, truncated, limit, truncation_reason, .. }) => {
-                let query = params.search_query.to_lowercase();
+                let query = search_query.to_lowercase();
                 let matches: Vec<&WorkflowyNode> = nodes.iter().filter(|n| {
                     let in_name = n.name.to_lowercase().contains(&query);
                     let in_desc = n.description.as_ref()
@@ -2960,9 +3089,9 @@ impl WorkflowyMcpServer {
 
                 if matches.is_empty() {
                     let hint = if truncated {
-                        format!("No nodes found matching '{}' (subtree truncated at {} nodes — narrow search or raise cap)", params.search_query, limit)
+                        format!("No nodes found matching '{}' (subtree truncated at {} nodes — narrow search or raise cap)", search_query, limit)
                     } else {
-                        format!("No nodes found matching '{}'", params.search_query)
+                        format!("No nodes found matching '{}'", search_query)
                     };
                     return Err(tool_invalid_params("smart_insert", None, hint));
                 }
@@ -2995,41 +3124,9 @@ impl WorkflowyMcpServer {
                 let target_id = target.id.clone();
                 let target_name = target.name.clone();
 
-                // Delegate to the shared workflow, which respects
-                // 2-space-indented hierarchy. Pre-2026-05-04 this
-                // handler inserted lines flat (no indent awareness)
-                // while the CLI respected indentation; aligning both
-                // surfaces on `insert_content_via_indented` collapses
-                // the divergence.
-                let cancel_guard = self.cancel_registry.guard();
-                let total_budget = Duration::from_millis(self.bulk_budget_ms);
-                let overall_deadline = Instant::now() + total_budget;
-                let ctx = crate::workflows::WorkflowContext::new(
-                    Some(&cancel_guard),
-                    Some(overall_deadline),
-                );
-                let (outcome, footprint) = crate::workflows::smart_insert_under_target(
-                    &self.client,
-                    &target_id,
-                    content,
-                    params.position.unwrap_or(Position::Bottom),
-                    &ctx,
-                )
-                .await
-                .map_err(|e| workflow_error_to_mcp("smart_insert", Some(&target_id), e))?;
-                self.apply_footprint(&footprint);
-                let created_count = match &outcome {
-                    crate::workflows::InsertContentOutcome::Complete { created_count, .. } => *created_count,
-                    crate::workflows::InsertContentOutcome::Partial { created_count, .. } => *created_count,
-                };
-
-                let payload = json!({
-                    "success": true,
-                    "created_count": created_count,
-                    "outcome": serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null),
-                    "target": { "id": target_id, "name": target_name },
-                    "message": format!("Inserted {} node(s) under '{}'", created_count, target_name)
-                });
+                let payload = self
+                    .smart_insert_payload(&target_id, Some(target_name.as_str()), content, placement)
+                    .await?;
                 let result = with_truncation_envelope(payload, truncated, limit, truncation_reason);
                 Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]))
             }
@@ -3493,8 +3590,9 @@ impl WorkflowyMcpServer {
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "duplicate_node", ToolKind::Bulk, params, {
         let resolved_node = self.validate_and_resolve(&params.node_id).await?;
-        check_node_id(&params.target_parent_id)?;
-        let resolved_target = self.resolve_node_ref(&params.target_parent_id).await?;
+        // The copy's destination is a parent position: a target key is
+        // accepted and the API resolves it.
+        let resolved_target = self.resolve_parent_ref(&params.target_parent_id).await?;
         let include_children = params.include_children.unwrap_or(true);
         info!(node_id = %resolved_node, target = %resolved_target, "Duplicating node");
 
@@ -3534,8 +3632,7 @@ impl WorkflowyMcpServer {
     ) -> Result<CallToolResult, McpError> {
         tool_handler!(self, "create_from_template", ToolKind::Bulk, params, {
         let resolved_template = self.validate_and_resolve(&params.template_node_id).await?;
-        check_node_id(&params.target_parent_id)?;
-        let resolved_target = self.resolve_node_ref(&params.target_parent_id).await?;
+        let resolved_target = self.resolve_parent_ref(&params.target_parent_id).await?;
         let vars = params.variables.unwrap_or_default();
         info!(template = %resolved_template, "Creating from template");
 
@@ -4134,9 +4231,10 @@ impl WorkflowyMcpServer {
         for op in &params.operations {
             // `parent_id` is a required NodeId; `""` is the explicit
             // workspace-root sentinel (skip UUID-shape validation for it).
-            if !op.parent_id.is_empty() {
+            if !op.parent_id.is_empty() && !defaults::is_workflowy_target_key(&op.parent_id) {
                 check_node_id(&op.parent_id)?;
             }
+            check_layout_mode("batch_create_nodes", None, op.layout_mode.as_deref())?;
             placements.push(placement_param(
                 "batch_create_nodes",
                 None,
@@ -4155,14 +4253,14 @@ impl WorkflowyMcpServer {
             let parent_id = if o.parent_id.is_empty() {
                 None
             } else {
-                Some(self.resolve_node_ref(&o.parent_id).await?)
+                Some(self.resolve_parent_ref(&o.parent_id).await?)
             };
             resolved_ops.push(BatchCreateOp {
                 name: o.name,
                 description: o.description,
                 parent_id,
                 position,
-                layout_mode: None,
+                layout_mode: o.layout_mode,
             });
         }
 
@@ -4201,7 +4299,7 @@ impl WorkflowyMcpServer {
                         self.name_index.ingest(&[WorkflowyNode {
                             id: created.id.clone(),
                             name: created.name.clone(),
-                            parent_id: created.parent_id.clone(),
+                            parent_id: index_parent(created.parent_id.as_deref()),
                             ..Default::default()
                         }]);
                         json!({
@@ -4440,16 +4538,20 @@ impl WorkflowyMcpServer {
             let mut resolved_ops: Vec<crate::workflows::TxnOp> =
                 Vec::with_capacity(params.operations.len());
             for (op, position) in params.operations.iter().zip(placements) {
+                // The node an op acts on is a destructive target: validated
+                // as an id, so a target key is refused by name rather than
+                // passed through verbatim for the API to resolve. Parents
+                // may be target keys.
                 let node_id = match &op.node_id {
-                    Some(raw) => Some(self.resolve_node_ref(raw).await?),
+                    Some(raw) => Some(self.validate_and_resolve(raw).await?),
                     None => None,
                 };
                 let parent_id = match &op.parent_id {
-                    Some(raw) => Some(self.resolve_node_ref(raw).await?),
+                    Some(raw) => Some(self.resolve_parent_ref(raw).await?),
                     None => None,
                 };
                 let new_parent_id = match &op.new_parent_id {
-                    Some(raw) => Some(self.resolve_node_ref(raw).await?),
+                    Some(raw) => Some(self.resolve_parent_ref(raw).await?),
                     None => None,
                 };
                 resolved_ops.push(crate::workflows::TxnOp {
@@ -5311,7 +5413,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Create a convention-based mirror of a canonical node under a new parent. Workflowy's public REST API does not expose native mirror creation, so this implements the documented `mirror_of:` / `canonical_of:` note convention that `audit_mirrors` already understands: a new node is created under target_parent with the same name as the canonical, its description carries `mirror_of: <canonical_uuid>`, and (when `pillar` is supplied and the canonical lacks one) the canonical gains a `canonical_of: <pillar>` marker. Edits to the canonical do NOT propagate to the mirror — the link is structural and human-curated, not live. Returns a JSON envelope with mirror_id, canonical_id, target_parent_id, name, scope_resolved, and audit_status (OK or ORPHAN_canonical_lacks_marker). Pass `dry_run=true` to preview the resolved canonical/target/mirror-name without writing — useful when batching multiple mirror passes across a synthesis.")]
+    #[tool(description = "Mirror a canonical node under a new parent. DEFAULT (native=true): a NATIVE Workflowy mirror via POST /nodes/{id}/mirror — one node shown in two places, so an edit through either changes both and it cannot drift. Its target_parent_id must be a real node (not \"\" and not a target key), its position \"top\" (default) or \"bottom\", and `pillar` is refused. Returns mode \"native\", mirror_id, origin_id. Remove it with remove_mirror; a node with mirrors cannot be deleted until they are removed. native=false keeps the note convention: a copy under target_parent carrying `mirror_of: <canonical_uuid>` (with `canonical_of: <pillar>` written to the canonical when `pillar` is supplied and it lacks one), which audit_mirrors classifies; returns mode \"convention\" and audit_status. Pass `dry_run=true` to preview either without writing.")]
     async fn create_mirror(
         &self,
         Parameters(params): Parameters<CreateMirrorParams>,
@@ -5332,6 +5434,76 @@ impl WorkflowyMcpServer {
         let scope_resolved = scope_resolved_label(target_parent.as_deref());
         let dry_run = params.dry_run.unwrap_or(false);
 
+        // NATIVE (the 3.0 default): POST /nodes/{id}/mirror through the
+        // shared workflow, which refuses a root or target-key parent, an
+        // index position and a pillar before anything is read or written.
+        if params.native.unwrap_or(true) {
+            if dry_run {
+                let preview = crate::workflows::create_mirror_native_dry_run(
+                    &self.client,
+                    &canonical_id,
+                    target_parent.as_deref(),
+                    position,
+                    params.pillar.as_deref(),
+                )
+                .await
+                .map_err(|e| workflow_error_to_mcp("create_mirror", Some(&canonical_id), e))?;
+                let payload = json!({
+                    "status": "dry_run",
+                    "mode": "native",
+                    "scope_resolved": scope_resolved,
+                    "canonical_id": preview.canonical_id,
+                    "target_parent_id": preview.target_parent_id,
+                    "position": preview.position,
+                    "mirror_name": preview.mirror_name,
+                    "message": format!(
+                        "dry_run: would create a native mirror of `{}` (`{}`) under `{}` at {}; nothing written.",
+                        preview.canonical_id, preview.mirror_name, preview.target_parent_id, preview.position,
+                    ),
+                });
+                return Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]));
+            }
+            // Validate, then invalidate BEFORE the write (the origin's
+            // mirror_ids and the parent's listing both change).
+            let (parent, _) = crate::workflows::validate_native_mirror(
+                &canonical_id,
+                target_parent.as_deref(),
+                position,
+                params.pillar.as_deref(),
+            )
+            .map_err(|e| workflow_error_to_mcp("create_mirror", Some(&canonical_id), e))?;
+            self.invalidate_for_mutation(&[canonical_id.as_str(), parent.as_str()]);
+            let cancel_guard = self.cancel_registry.guard();
+            let ctx = crate::workflows::WorkflowContext::new(Some(&cancel_guard), None);
+            let (result, footprint) = crate::workflows::create_mirror_native(
+                &self.client,
+                &canonical_id,
+                target_parent.as_deref(),
+                position,
+                params.pillar.as_deref(),
+                &ctx,
+            )
+            .await
+            .map_err(|e| workflow_error_to_mcp("create_mirror", Some(&canonical_id), e))?;
+            self.apply_footprint(&footprint);
+            let payload = json!({
+                "status": "ok",
+                "mode": "native",
+                "scope_resolved": scope_resolved,
+                "mirror_id": result.mirror_id,
+                "origin_id": result.origin_id,
+                "canonical_id": result.canonical_id,
+                "target_parent_id": result.target_parent_id,
+                "position": result.position,
+                "message": format!(
+                    "Created native mirror `{}` of `{}` under `{}` ({}). It shows the origin itself; \
+                     remove it with remove_mirror.",
+                    result.mirror_id, result.origin_id, result.target_parent_id, result.position,
+                ),
+            });
+            return Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]));
+        }
+
         // Dry-run path: delegate to `create_mirror_dry_run` so this
         // surface and the `wflow-do create-mirror --dry-run` CLI
         // share a single resolution path. The MCP wrapper just adds
@@ -5351,6 +5523,7 @@ impl WorkflowyMcpServer {
             .map_err(|e| workflow_error_to_mcp("create_mirror", Some(&canonical_id), e))?;
             let payload = json!({
                 "status": "dry_run",
+                "mode": "convention",
                 "scope_resolved": scope_resolved,
                 "canonical_id": preview.canonical_id,
                 "target_parent_id": preview.target_parent_id,
@@ -5391,6 +5564,7 @@ impl WorkflowyMcpServer {
 
         let payload = json!({
             "status": "ok",
+            "mode": "convention",
             "scope_resolved": scope_resolved,
             "mirror_id": result.mirror_id,
             "canonical_id": result.canonical_id,
@@ -5408,6 +5582,46 @@ impl WorkflowyMcpServer {
             ),
         });
         Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]))
+        })
+    }
+
+    #[tool(description = "Remove a NATIVE Workflowy mirror (DELETE /nodes/{mirror_id}/mirror). Pass the mirror node's id — the `mirror_id` create_mirror returned, or an id from the origin's `data.mirror.mirror_ids` — never the origin. The origin and every other mirror survive. This is also the way to clear a node's mirrors before deleting it: the API refuses to delete a node that has mirrors. Convention mirrors (native=false) are ordinary nodes; delete those with delete_node.")]
+    async fn remove_mirror(
+        &self,
+        Parameters(params): Parameters<RemoveMirrorParams>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_handler!(self, "remove_mirror", ToolKind::Write, params, {
+        // Destructive target: ids only, never a target key.
+        let resolved = self.validate_and_resolve(&params.mirror_id).await?;
+        self.invalidate_for_mutation(&[resolved.as_str()]);
+        match self.client.delete_native_mirror(&resolved).await {
+            Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "scope_resolved: {}\n\nRemoved native mirror `{}`; its origin is untouched",
+                scope_resolved_label(Some(&resolved)),
+                resolved
+            ))])),
+            Err(e) => Err(tool_error("remove_mirror", Some(&resolved), e)),
+        }
+        })
+    }
+
+    #[tool(description = "List the target keys Workflowy accepts in place of a node id: the system targets (inbox, today, tomorrow, next_week, calendar) and this account's custom shortcut keys, each with the name of the node it resolves to. A key can be passed wherever a PARENT is expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, move_node new_parent_id, transaction parents) and to the read-only get_node and list_children; never to a tool that deletes, edits, completes or moves the node it names. Calendar literals (YYYY, YYYY-MM, YYYY-MM-DD) are accepted too and are not listed.")]
+    async fn list_targets(
+        &self,
+        Parameters(params): Parameters<ListTargetsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_handler!(self, "list_targets", ToolKind::Read, params, {
+        match self.client.list_targets().await {
+            Ok(targets) => {
+                let payload = json!({
+                    "count": targets.len(),
+                    "targets": targets,
+                    "also_accepted": ["YYYY", "YYYY-MM", "YYYY-MM-DD"],
+                });
+                Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]))
+            }
+            Err(e) => Err(tool_error("list_targets", None, e)),
+        }
         })
     }
 
@@ -5995,7 +6209,7 @@ mod tests {
             "selection": 1,
             "position": "top"
         })).unwrap();
-        assert_eq!(params.search_query, "Office");
+        assert_eq!(params.search_query.as_deref(), Some("Office"));
         assert!(params.content.contains("Sub-task"));
         assert_eq!(params.selection, Some(1));
         assert_eq!(params.position, Some(Position::Top));
@@ -6234,6 +6448,7 @@ mod tests {
             "workflowy_status",
             "health_check",
             "cancel_all",
+            "list_targets",
             // `get_recent_tool_calls` accepts an optional `limit`, so
             // it stays in the parameter-bearing set.
         ];
@@ -7223,7 +7438,7 @@ mod tests {
                 parent_id: NodeId::from("ffffffffffff"),
                 priority: None,
                 position: None,
-                layout: None,
+                layout_mode: None,
                 idempotency_key: None,
             }))
             .await
@@ -7322,7 +7537,7 @@ mod tests {
                 parent_id: NodeId::from(""),
                 priority: Some(1),
                 position: Some(Position::Top),
-                layout: None,
+                layout_mode: None,
                 idempotency_key: None,
             }))
             .await
@@ -7509,6 +7724,7 @@ mod tests {
     async fn edit_node_rejects_empty_update() {
         let server = new_test_server();
         let params = EditNodeParams {
+            layout_mode: None,
             node_id: NodeId::from(valid_id()),
             name: None,
             description: None,
@@ -7525,6 +7741,7 @@ mod tests {
     async fn edit_node_rejects_invalid_id() {
         let server = new_test_server();
         let params = EditNodeParams {
+            layout_mode: None,
             node_id: NodeId::from(""),
             name: Some("x".to_string()),
             description: None,
@@ -8185,6 +8402,7 @@ mod tests {
         let id = valid_id();
         let err = server
             .create_mirror(Parameters(CreateMirrorParams {
+                native: Some(false),
                 canonical_node_id: NodeId::from(id),
                 target_parent_id: NodeId::from(id),
                 priority: None,
@@ -8335,6 +8553,7 @@ mod tests {
     async fn batch_create_nodes_validates_parent_ids_eagerly() {
         let server = new_test_server();
         let bad = BatchCreateOpParams {
+            layout_mode: None,
             name: "x".to_string(),
             description: None,
             parent_id: NodeId::from("not-a-uuid"),
@@ -8342,6 +8561,7 @@ mod tests {
             position: None,
         };
         let good = BatchCreateOpParams {
+            layout_mode: None,
             name: "y".to_string(),
             description: None,
             parent_id: NodeId::from(""),
@@ -9907,7 +10127,7 @@ mod load_tests {
             parent_id: NodeId::from(""),
             priority: None,
             position: None,
-            layout: None,
+            layout_mode: None,
             idempotency_key: Some(key.to_string()),
         };
 
@@ -10491,6 +10711,7 @@ mod load_tests {
 
         let err = server
             .edit_node(Parameters(EditNodeParams {
+                layout_mode: None,
                 node_id: NodeId::from(target_uuid),
                 name: Some("x".into()),
                 description: Some("y".into()),
@@ -10960,7 +11181,7 @@ mod load_tests {
                     parent_id: NodeId::from(""),
                     priority: None,
                     position: None,
-                    layout: None,
+                    layout_mode: None,
                     idempotency_key: None,
                 }))
                 .await
@@ -12298,5 +12519,237 @@ mod load_tests {
             body.contains("\"429\"") && body.contains("\"rate limit\""),
             "classify_degraded_kind must match BOTH the bare 429 status marker and the `rate limit` prose so cached + live paths both route correctly",
         );
+    }
+
+    // --- Target keys, native mirrors, list_targets (3.0) ---
+
+    /// Where the handler body of `name` sits in the production source:
+    /// from `async fn name(` to the next `#[tool(`.
+    fn handler_body<'a>(production: &'a str, name: &str) -> &'a str {
+        let start = production
+            .find(&format!("async fn {name}("))
+            .unwrap_or_else(|| panic!("handler `{name}` not found"));
+        let rest = &production[start..];
+        let end = rest[1..].find("#[tool(").map(|i| i + 1).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// A target key is a placeholder the API resolves to a node chosen by
+    /// date or by account setting. In a parent position a slip puts a node
+    /// in the wrong place; as the node a tool deletes, edits, completes,
+    /// moves or un-mirrors it would hit whatever `today` currently is. Every
+    /// destructive target refuses a key by name and sends nothing, a
+    /// calendar literal included (`2026-12-04` strips to eight hex digits
+    /// and would otherwise pass as a doc-prefix short hash). The source half
+    /// pins that `resolve_parent_ref`, the one route a key takes into a
+    /// handler, appears in no destructive handler body.
+    #[tokio::test]
+    async fn destructive_targets_never_accept_target_keys() {
+        let mock = MockServer::start().await;
+        let server = server_against(&mock).await;
+        for key in ["today", "inbox", "next_week", "2026-12-04", "2026-12", "2026"] {
+            let refusals: Vec<(&str, Result<CallToolResult, McpError>)> = vec![
+                ("delete_node", server.delete_node(Parameters(DeleteNodeParams {
+                    node_id: NodeId::from(key),
+                    expect_name: None,
+                })).await),
+                ("edit_node", server.edit_node(Parameters(EditNodeParams {
+                    node_id: NodeId::from(key),
+                    name: Some("x".to_string()),
+                    description: None,
+                    layout_mode: None,
+                })).await),
+                ("complete_node", server.complete_node(Parameters(CompleteNodeParams {
+                    node_id: NodeId::from(key),
+                    completed: None,
+                })).await),
+                ("move_node", server.move_node(Parameters(MoveNodeParams {
+                    node_id: NodeId::from(key),
+                    new_parent_id: NodeId::from(id_a()),
+                    priority: None,
+                    position: None,
+                })).await),
+                ("remove_mirror", server.remove_mirror(Parameters(RemoveMirrorParams {
+                    mirror_id: NodeId::from(key),
+                })).await),
+            ];
+            for (tool, result) in refusals {
+                let msg = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{tool} must refuse target key `{key}`"))
+                    .to_string();
+                assert!(msg.contains("target key"), "{tool} must refuse `{key}` by name: {msg}");
+            }
+        }
+        assert!(
+            mock.received_requests().await.unwrap_or_default().is_empty(),
+            "a refused target key must send no request"
+        );
+
+        let src = include_str!("mod.rs");
+        let production = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
+        for name in [
+            "edit_node", "delete_node", "complete_node", "remove_mirror",
+            "bulk_update", "bulk_tag", "reorder_nodes",
+        ] {
+            assert!(
+                !handler_body(production, name).contains("resolve_parent_ref("),
+                "`{name}` acts on the node it is given; it must resolve ids with \
+                 validate_and_resolve, never resolve_parent_ref"
+            );
+        }
+        let mv = handler_body(production, "move_node");
+        assert!(
+            mv.contains("self.validate_and_resolve(&params.node_id)")
+                && !mv.contains("resolve_parent_ref(&params.node_id"),
+            "move_node: the moved node is an id; only new_parent_id may be a target key"
+        );
+        let txn = handler_body(production, "transaction");
+        assert_eq!(
+            txn.matches("resolve_parent_ref(").count(),
+            2,
+            "transaction: exactly parent_id and new_parent_id may be target keys"
+        );
+        let check = &production[production.find("fn check_node_id(").unwrap()..];
+        let key_at = check.find("is_workflowy_target_key").expect("check_node_id must refuse target keys");
+        let hash_at = check.find("is_short_hash(id_ref)").expect("short-hash branch");
+        assert!(key_at < hash_at, "the target-key refusal must run before the short-hash pass-through");
+    }
+
+    /// The other half: a parent position takes a key verbatim, the API
+    /// resolves it, and `scope_resolved` names it as a target.
+    #[tokio::test]
+    async fn create_node_sends_a_target_key_parent_verbatim() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/nodes"))
+            .and(body_partial_json(json!({"name": "note", "parent_id": "today"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"item_id": "00000000-0000-0000-0000-0000000000d1"}),
+            ))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let server = server_against(&mock).await;
+        let result = server
+            .create_node(Parameters(CreateNodeParams {
+                name: "note".to_string(),
+                description: None,
+                parent_id: NodeId::from("today"),
+                position: None,
+                priority: None,
+                layout_mode: None,
+                idempotency_key: None,
+            }))
+            .await
+            .expect("a target-key parent must be accepted");
+        let text = body_text(&result);
+        assert!(text.contains("scope_resolved: target:today"), "got: {text}");
+    }
+
+    /// 3.0 default: `create_mirror` makes a NATIVE mirror through
+    /// `POST /nodes/{id}/mirror`, at the top unless told otherwise.
+    #[tokio::test]
+    async fn create_mirror_is_native_by_default() {
+        let parent = "66666666-7777-8888-9999-000000000000";
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/nodes/{}/mirror", id_a())))
+            .and(body_partial_json(json!({"parent_id": parent, "position": "top"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"item_id": "00000000-0000-0000-0000-0000000000e1", "origin_id": id_a()}),
+            ))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let server = server_against(&mock).await;
+        let result = server
+            .create_mirror(Parameters(CreateMirrorParams {
+                canonical_node_id: NodeId::from(id_a()),
+                target_parent_id: NodeId::from(parent),
+                native: None,
+                position: None,
+                priority: None,
+                pillar: None,
+                dry_run: None,
+            }))
+            .await
+            .expect("native mirror create");
+        let payload: serde_json::Value = serde_json::from_str(&body_text(&result)).expect("json payload");
+        assert_eq!(payload["mode"], "native");
+        assert_eq!(payload["mirror_id"], "00000000-0000-0000-0000-0000000000e1");
+        assert_eq!(payload["origin_id"], id_a());
+    }
+
+    /// A native mirror's refusals happen before any request: no root parent
+    /// (the endpoint takes a full id) and no pillar (a convention concept).
+    #[tokio::test]
+    async fn native_mirror_refuses_root_parent_and_pillar_before_any_request() {
+        let mock = MockServer::start().await;
+        let server = server_against(&mock).await;
+        let mk = |parent: &str, pillar: Option<&str>| CreateMirrorParams {
+            canonical_node_id: NodeId::from(id_a()),
+            target_parent_id: NodeId::from(parent),
+            native: Some(true),
+            position: None,
+            priority: None,
+            pillar: pillar.map(str::to_string),
+            dry_run: None,
+        };
+        let root = server.create_mirror(Parameters(mk("", None))).await.expect_err("root refused");
+        assert!(root.to_string().contains("native mirror needs a real target_parent_id"), "{root}");
+        let pillar = server
+            .create_mirror(Parameters(mk("66666666-7777-8888-9999-000000000000", Some("lead"))))
+            .await
+            .expect_err("pillar refused");
+        assert!(pillar.to_string().contains("pillar"), "{pillar}");
+        assert!(mock.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_mirror_and_list_targets_hit_their_endpoints() {
+        let mock = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/nodes/{}/mirror", id_a())))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/targets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"targets": [
+                {"key": "inbox", "type": "system", "name": "Inbox"}
+            ]})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let server = server_against(&mock).await;
+        let removed = server
+            .remove_mirror(Parameters(RemoveMirrorParams { mirror_id: NodeId::from(id_a()) }))
+            .await
+            .expect("remove_mirror");
+        assert!(body_text(&removed).contains("Removed native mirror"));
+        let targets = server.list_targets(Parameters(ListTargetsParams {})).await.expect("list_targets");
+        let payload: serde_json::Value = serde_json::from_str(&body_text(&targets)).expect("json");
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["targets"][0]["key"], "inbox");
+        assert_eq!(payload["targets"][0]["type"], "system");
+    }
+
+    #[tokio::test]
+    async fn edit_node_refuses_an_unknown_layout_mode_before_any_write() {
+        let mock = MockServer::start().await;
+        let server = server_against(&mock).await;
+        let err = server
+            .edit_node(Parameters(EditNodeParams {
+                node_id: NodeId::from(id_a()),
+                name: None,
+                description: None,
+                layout_mode: Some("banner".to_string()),
+            }))
+            .await
+            .expect_err("unknown layout_mode must be refused");
+        assert!(err.to_string().contains("banner"), "{err}");
+        assert!(mock.received_requests().await.unwrap_or_default().is_empty());
     }
 }

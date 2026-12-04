@@ -189,6 +189,10 @@ impl MutationFootprint {
         description: Option<String>,
         parent_id: Option<String>,
     ) {
+        // A target key (`today`) is where the caller pointed, not a node
+        // id: recording it would put a dangling link in the index's parent
+        // chain. The real parent is unknown until a read, so leave it out.
+        let parent_id = parent_id.filter(|p| !crate::defaults::is_workflowy_target_key(p));
         self.created_nodes.push(WorkflowyNode {
             id: id.into(),
             name: name.into(),
@@ -230,6 +234,10 @@ impl MutationFootprint {
 pub fn scope_resolved_label(resolved: Option<&str>) -> String {
     match resolved {
         None => "workspace_root".to_string(),
+        // A Workflowy target key the API resolves itself (`today`,
+        // `inbox`, `2026-12-04`): named as such so an audit does not read
+        // it as a node id.
+        Some(key) if crate::defaults::is_workflowy_target_key(key) => format!("target:{}", key),
         Some(uuid) => format!("scoped:{}", uuid),
     }
 }
@@ -320,6 +328,138 @@ pub async fn walk_parent_chain(
     // Reverse so index 0 is root, last is the requested node.
     segments.reverse();
     Ok(ParentChain { segments, truncated: hit_depth_cap })
+}
+
+// ---------------------------------------------------------------------
+// create_mirror (native)
+// ---------------------------------------------------------------------
+
+/// Outcome of [`create_mirror_native`]: the new mirror and the origin the
+/// API reports it shows. Both surfaces project it into their own output.
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeMirrorResult {
+    pub mirror_id: String,
+    pub origin_id: String,
+    pub canonical_id: String,
+    pub target_parent_id: String,
+    pub position: Position,
+}
+
+/// Read-only preview of [`create_mirror_native`]: the request after
+/// validation, and the name the mirror will show (the origin's).
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeMirrorPreview {
+    pub canonical_id: String,
+    pub target_parent_id: String,
+    pub position: Position,
+    pub mirror_name: String,
+}
+
+/// Check a native-mirror request before anything is read or written, and
+/// return the parent and the placement to send. Each refusal names the
+/// way forward:
+///
+/// - the API takes a full node id as a mirror's parent: no workspace root
+///   and no target key;
+/// - a mirror under its own origin is refused, as for convention mirrors;
+/// - `position` is `top` or `bottom` (the endpoint takes no index), and
+///   defaults to `top`, where a create with no placement lands;
+/// - `pillar` annotates a canonical for the note convention and means
+///   nothing for a native mirror, so supplying it is refused rather than
+///   silently dropped.
+pub fn validate_native_mirror(
+    canonical_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+) -> Result<(String, Position)> {
+    let invalid = |reason: &str| WorkflowyError::InvalidInput { reason: reason.to_string() };
+    let parent = match target_parent_id {
+        None => {
+            return Err(invalid(
+                "a native mirror needs a real target_parent_id: the API takes a full node id, \
+                 not the workspace root. Pass native=false for a convention mirror at the root",
+            ))
+        }
+        Some(p) if crate::defaults::is_workflowy_target_key(p) => {
+            return Err(invalid(
+                "a native mirror's target_parent_id must be a node id: the mirror endpoint \
+                 does not resolve target keys. Read the target's node id first (get_node)",
+            ))
+        }
+        Some(p) => p,
+    };
+    refuse_self_mirror(canonical_id, Some(parent))?;
+    let position = position.unwrap_or(Position::Top);
+    if !position.is_edge() {
+        return Err(invalid(
+            "a native mirror's position is \"top\" or \"bottom\": the mirror endpoint takes no index. \
+             Create it at an edge, then move_node it to the index",
+        ));
+    }
+    if normalise_pillar(pillar).is_some() {
+        return Err(invalid(
+            "pillar writes a canonical_of: marker for a convention mirror and has no meaning \
+             for a native one. Drop pillar, or pass native=false",
+        ));
+    }
+    Ok((parent.to_string(), position))
+}
+
+/// Preview a native mirror without writing: validates the request and reads
+/// the origin, so a missing node fails here rather than on the write.
+pub async fn create_mirror_native_dry_run(
+    client: &WorkflowyClient,
+    canonical_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+) -> Result<NativeMirrorPreview> {
+    let (parent, position) = validate_native_mirror(canonical_id, target_parent_id, position, pillar)?;
+    let canonical = client.get_node(canonical_id).await?;
+    Ok(NativeMirrorPreview {
+        canonical_id: canonical_id.to_string(),
+        target_parent_id: parent,
+        position,
+        mirror_name: canonical.name,
+    })
+}
+
+/// Create a NATIVE mirror of `canonical_id` under `target_parent_id`
+/// (`POST /nodes/{id}/mirror`): one node shown in two places, so it cannot
+/// drift, and nothing is written to either node's note. The default for
+/// `create_mirror` since 3.0; the note convention remains as
+/// [`create_mirror_via_convention`] (`native=false`).
+///
+/// The footprint invalidates the origin (its `data.mirror.mirror_ids`
+/// changed) and the parent's listing. The MCP handler also invalidates
+/// both BEFORE calling, so a timeout cannot strand a stale listing.
+pub async fn create_mirror_native(
+    client: &WorkflowyClient,
+    canonical_id: &str,
+    target_parent_id: Option<&str>,
+    position: Option<Position>,
+    pillar: Option<&str>,
+    _ctx: &WorkflowContext<'_>,
+) -> Result<(NativeMirrorResult, MutationFootprint)> {
+    let (parent, position) = validate_native_mirror(canonical_id, target_parent_id, position, pillar)?;
+    let mut footprint = MutationFootprint::new();
+    footprint.invalidate_node(canonical_id);
+    footprint.invalidate_cache_only(parent.clone());
+    let resp = client
+        .create_native_mirror(canonical_id, &parent, Some(position))
+        .await?;
+    footprint.invalidate_cache_only(resp.item_id.clone());
+    Ok((
+        NativeMirrorResult {
+            mirror_id: resp.item_id,
+            origin_id: resp.origin_id,
+            canonical_id: canonical_id.to_string(),
+            target_parent_id: parent,
+            position,
+        },
+        footprint,
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -3789,5 +3929,37 @@ mod tests {
         };
         assert_eq!(transform(&root), ("Copy of Project".to_string(), Some("keep me".to_string())));
         assert_eq!(transform(&child), ("Task".to_string(), None));
+    }
+
+    #[test]
+    fn validate_native_mirror_admits_a_real_parent_at_an_edge_and_nothing_else() {
+        use crate::types::Position;
+        let canon = "11111111-2222-3333-4444-555555555555";
+        let parent = "66666666-7777-8888-9999-000000000000";
+        assert_eq!(
+            validate_native_mirror(canon, Some(parent), None, None).unwrap(),
+            (parent.to_string(), Position::Top),
+            "default placement is the top"
+        );
+        assert_eq!(
+            validate_native_mirror(canon, Some(parent), Some(Position::Bottom), Some("  ")).unwrap().1,
+            Position::Bottom,
+            "a blank pillar is no pillar"
+        );
+        for (why, parent, position, pillar) in [
+            ("root", None, None, None),
+            ("target key", Some("today"), None, None),
+            ("self", Some(canon), None, None),
+            ("index", Some(parent), Some(Position::Index(2)), None),
+            ("pillar", Some(parent), None, Some("lead")),
+        ] {
+            assert!(
+                matches!(
+                    validate_native_mirror(canon, parent, position, pillar),
+                    Err(WorkflowyError::InvalidInput { .. })
+                ),
+                "{why} must be refused as invalid input"
+            );
+        }
     }
 }
