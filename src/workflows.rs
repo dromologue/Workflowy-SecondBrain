@@ -463,6 +463,65 @@ pub async fn create_mirror_native(
 }
 
 // ---------------------------------------------------------------------
+// created_since (3.0)
+// ---------------------------------------------------------------------
+
+/// `created_since` as both surfaces report it: the aggregation plus what
+/// the exclusion set withheld, so a reader can tell a filtered answer from
+/// a complete one.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedSinceReport {
+    #[serde(flatten)]
+    pub result: crate::utils::aggregation::CreatedSince,
+    /// Exclusion tokens in force (`WORKFLOWY_INDEX_EXCLUDE_SUBTREES` and its
+    /// file). Zero means nothing was withheld.
+    pub exclusions_configured: usize,
+    /// Nodes the exclusion set withheld from the answer.
+    pub withheld: usize,
+    /// Always `"nodes-export"`: one bulk read of the whole tree.
+    pub source: &'static str,
+}
+
+/// Read the whole tree with one `GET /nodes-export`, withhold the excluded
+/// subtrees when an exclusion set is configured, and report what was
+/// CREATED in the window under each root. Shared by the MCP `created_since`
+/// tool and `wflow-do created-since`.
+///
+/// One export rather than a walk because a walk's budget stops quietly on a
+/// large subtree. The cost is the endpoint's throttle: Workflowy allows
+/// about one export a minute (`EXPORT_MIN_INTERVAL_MS`), and a second call
+/// inside that floor comes back 429 with a `retry_after`, so this is a
+/// once-per-session read.
+///
+/// An empty exclusion set is not refused. This repository's server runs on
+/// the caller's own machine, where the whole tree is already the caller's;
+/// a deployment that replicates its answers off the machine configures the
+/// set, and then it binds here as it binds on the persisted index.
+pub async fn created_since_via_export(
+    client: &WorkflowyClient,
+    roots: &[String],
+    since_secs: i64,
+    until_secs: Option<i64>,
+    limit: usize,
+) -> Result<CreatedSinceReport> {
+    let tokens = crate::defaults::index_excluded_subtrees();
+    let all = client.export_all().await?;
+    let drop = crate::utils::name_index::excluded_from_tree(&all, &tokens);
+    let kept: Vec<WorkflowyNode> = if drop.is_empty() {
+        all
+    } else {
+        all.into_iter().filter(|n| !drop.contains(&n.id)).collect()
+    };
+    let result = crate::utils::aggregation::compute_created_since(&kept, roots, since_secs, until_secs, limit);
+    Ok(CreatedSinceReport {
+        result,
+        exclusions_configured: tokens.len(),
+        withheld: drop.len(),
+        source: "nodes-export",
+    })
+}
+
+// ---------------------------------------------------------------------
 // create_mirror
 // ---------------------------------------------------------------------
 

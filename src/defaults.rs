@@ -530,6 +530,10 @@ pub fn default_review_root() -> Option<String> {
 /// almost certainly a typo. Since a silently-ignored exclusion token is a
 /// privacy leak rather than a cosmetic bug, such tokens are dropped with a
 /// warning rather than passed through as a never-matching filter.
+/// Entries `created_since` lists per root when the caller sets no limit.
+/// `added_count` still reports the full number.
+pub const CREATED_SINCE_DEFAULT_LIMIT: usize = 200;
+
 pub fn index_excluded_subtrees() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();

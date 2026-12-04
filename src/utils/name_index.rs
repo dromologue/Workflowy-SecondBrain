@@ -114,6 +114,27 @@ struct PersistedEntry {
 /// closing it needs the ancestry the index does not have. In practice walks
 /// return whole levels, so a node's parent is present whenever the node is.
 fn excluded_ids(nodes: &[PersistedEntry], tokens: &[String]) -> HashSet<String> {
+    excluded_ids_by(
+        nodes.iter().map(|n| (n.id.as_str(), n.parent_id.as_deref())),
+        tokens,
+    )
+}
+
+/// [`excluded_ids`] over full tree nodes, for a caller holding an export
+/// rather than index entries (`created_since`, which returns node names and
+/// so withholds the same subtrees the persisted index does). One walk, so
+/// the two cannot disagree about what an exclusion token covers.
+pub fn excluded_from_tree(nodes: &[WorkflowyNode], tokens: &[String]) -> HashSet<String> {
+    excluded_ids_by(
+        nodes.iter().map(|n| (n.id.as_str(), n.parent_id.as_deref())),
+        tokens,
+    )
+}
+
+fn excluded_ids_by<'a>(
+    nodes: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    tokens: &[String],
+) -> HashSet<String> {
     let mut out: HashSet<String> = HashSet::new();
     if tokens.is_empty() {
         return out;
@@ -133,17 +154,17 @@ fn excluded_ids(nodes: &[PersistedEntry], tokens: &[String]) -> HashSet<String> 
 
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut stack: Vec<&str> = Vec::new();
-    for n in nodes {
-        if let Some(p) = n.parent_id.as_deref() {
-            children.entry(p).or_default().push(n.id.as_str());
+    for (id, parent) in nodes {
+        if let Some(p) = parent {
+            children.entry(p).or_default().push(id);
             // Seed on the parent as well: the excluded root is usually
             // absent from the index precisely because this filter works.
             if is_match(p) {
-                stack.push(n.id.as_str());
+                stack.push(id);
             }
         }
-        if is_match(&n.id) {
-            stack.push(n.id.as_str());
+        if is_match(id) {
+            stack.push(id);
         }
     }
 
@@ -1300,6 +1321,28 @@ mod tests {
     /// The filter therefore sits at the serialisation boundary, not at
     /// `ingest`, and these tests assert both halves of that.
     mod excluded_subtrees {
+
+        /// The tree-node form applies the same walk as the index-entry form:
+        /// an excluded root and everything beneath it, seeded on the parent
+        /// too, and nothing at all when no token is configured.
+        #[test]
+        fn excluded_from_tree_matches_the_index_walk() {
+            let node = |id: &str, parent: Option<&str>| WorkflowyNode {
+                id: id.to_string(),
+                parent_id: parent.map(String::from),
+                ..Default::default()
+            };
+            // The excluded root itself is absent, as it is once purged.
+            let nodes = vec![
+                node("kid", Some(EXCL_ROOT)),
+                node("grandkid", Some("kid")),
+                node("kept", Some("elsewhere")),
+            ];
+            let out = excluded_from_tree(&nodes, &[EXCL_ROOT.to_string()]);
+            assert!(out.contains("kid") && out.contains("grandkid"));
+            assert!(!out.contains("kept"));
+            assert!(excluded_from_tree(&nodes, &[]).is_empty());
+        }
         use super::*;
 
         const EXCL_ROOT: &str = "e0000000-0000-4000-8000-000000000000";

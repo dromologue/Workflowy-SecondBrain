@@ -3191,6 +3191,40 @@ impl WorkflowyMcpServer {
         })
     }
 
+    #[tool(description = "Nodes CREATED in a time window, grouped under the roots you name. Use this, not get_recent_changes, for \"what was added\": that tool keys on modifiedAt and cannot tell an addition from an edit. Reads the whole tree with ONE bulk export (GET /nodes-export) rather than a walk, whose budget stops quietly on large subtrees. Workflowy throttles the export to about one call a minute, so call this once per session and never in a loop; a second call inside the floor returns rate_limited with retry_after_secs. Params: days (default 7) or since_unix_seconds, optional until_unix_seconds (exclusive), root_ids, limit per root (default 200). Each root block carries present, descendants, added_count, truncated and the added entries (id, name, path, under_root, created_at, modified_at, completed), oldest first. Subtrees named by WORKFLOWY_INDEX_EXCLUDE_SUBTREES are withheld when that set is configured; exclusions_configured and withheld say what was.")]
+    async fn created_since(
+        &self,
+        Parameters(params): Parameters<CreatedSinceParams>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_handler!(self, "created_since", ToolKind::Bulk, params, {
+        let (since_secs, until_secs) = crate::utils::aggregation::created_since_window(
+            Utc::now().timestamp(),
+            params.days,
+            params.since_unix_seconds,
+            params.until_unix_seconds,
+        )
+        .map_err(|msg| tool_invalid_params("created_since", None, msg))?;
+        let limit = params.limit.unwrap_or(defaults::CREATED_SINCE_DEFAULT_LIMIT);
+        // Roots are scopes, not parents: ids only.
+        let mut roots: Vec<String> = Vec::new();
+        for r in params.root_ids.as_deref().unwrap_or_default() {
+            roots.push(self.validate_and_resolve(r).await?);
+        }
+        let report = crate::workflows::created_since_via_export(
+            &self.client,
+            &roots,
+            since_secs,
+            until_secs,
+            limit,
+        )
+        .await
+        .map_err(|e| workflow_error_to_mcp("created_since", None, e))?;
+        let payload = serde_json::to_value(&report)
+            .map_err(|e| tool_error("created_since", None, e))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]))
+        })
+    }
+
     #[tool(description = "Get recently modified nodes within a time window.")]
     async fn get_recent_changes(
         &self,
@@ -12792,5 +12826,62 @@ mod load_tests {
         assert_eq!(wire["data"]["retryable"], false, "{wire}");
         let hint = wire["data"]["hint"].as_str().unwrap_or_default();
         assert!(hint.contains("remove_mirror") && hint.contains("mirror_ids"), "{hint}");
+    }
+
+    /// `created_since` is one bulk export, read on `createdAt`: a node
+    /// edited in the window is not an arrival, and a root that is not in the
+    /// tree is reported absent rather than empty.
+    #[tokio::test]
+    async fn created_since_reads_one_export_and_groups_by_root() {
+        let now = chrono::Utc::now().timestamp();
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/nodes-export"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"nodes": [
+                {"id": id_a(), "name": "Inbox", "createdAt": 1_000},
+                {"id": "c1", "name": "arrived", "parent_id": id_a(), "createdAt": now - 3_600, "modifiedAt": now - 3_600},
+                {"id": "c2", "name": "edited only", "parent_id": id_a(), "createdAt": 1_000, "modifiedAt": now - 60}
+            ]})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let server = server_against(&mock).await;
+        let missing = "66666666-7777-8888-9999-000000000000";
+        let result = server
+            .created_since(Parameters(CreatedSinceParams {
+                days: Some(1),
+                since_unix_seconds: None,
+                until_unix_seconds: None,
+                root_ids: Some(vec![NodeId::from(id_a()), NodeId::from(missing)]),
+                limit: None,
+            }))
+            .await
+            .expect("created_since");
+        let v: serde_json::Value = serde_json::from_str(&body_text(&result)).expect("json");
+        assert_eq!(v["source"], "nodes-export");
+        assert_eq!(v["count"], 1, "{v}");
+        assert_eq!(v["roots"][0]["present"], true);
+        assert_eq!(v["roots"][0]["descendants"], 2);
+        assert_eq!(v["roots"][0]["added"][0]["id"], "c1");
+        assert_eq!(v["roots"][1]["present"], false, "{v}");
+        assert_eq!(v["withheld"], 0);
+    }
+
+    #[tokio::test]
+    async fn created_since_refuses_an_empty_window_before_reading() {
+        let mock = MockServer::start().await;
+        let server = server_against(&mock).await;
+        let err = server
+            .created_since(Parameters(CreatedSinceParams {
+                days: None,
+                since_unix_seconds: Some(1_787_000_000),
+                until_unix_seconds: Some(1_786_000_000),
+                root_ids: None,
+                limit: None,
+            }))
+            .await
+            .expect_err("an empty window is refused");
+        assert!(err.to_string().contains("window is empty"), "{err}");
+        assert!(mock.received_requests().await.unwrap_or_default().is_empty());
     }
 }

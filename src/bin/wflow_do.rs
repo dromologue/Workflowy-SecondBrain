@@ -303,6 +303,26 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         depth: usize,
     },
+    /// Nodes CREATED in a window, grouped under the roots that contain them,
+    /// from one bulk export of the whole tree. Mirrors MCP `created_since`.
+    /// The export is throttled to about one call a minute.
+    CreatedSince {
+        /// Root id to group under; repeat for several. Omit for the whole tree.
+        #[arg(long = "root")]
+        roots: Vec<String>,
+        /// Look back this many days (default 7). Ignored when --since is given.
+        #[arg(long)]
+        days: Option<i64>,
+        /// Window start, unix seconds. Overrides --days.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Exclusive window end, unix seconds. Omit for now.
+        #[arg(long)]
+        until: Option<i64>,
+        /// Most entries listed per root.
+        #[arg(long, default_value_t = defaults::CREATED_SINCE_DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// Recently modified nodes within a time window. Mirrors MCP
     /// `get_recent_changes`.
     RecentChanges {
@@ -715,6 +735,7 @@ fn cmd_name(cmd: &Cmd) -> &'static str {
         Cmd::Upcoming { .. } => "upcoming",
         Cmd::DailyReview { .. } => "daily-review",
         Cmd::RecentChanges { .. } => "recent-changes",
+        Cmd::CreatedSince { .. } => "created-since",
         Cmd::ProjectSummary { .. } => "project-summary",
         Cmd::Insert { .. } => "insert",
         Cmd::SmartInsert { .. } => "smart-insert",
@@ -1696,6 +1717,23 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 );
             }
             println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Cmd::CreatedSince { roots, days, since, until, limit } => {
+            let (since_secs, until_secs) =
+                workflowy_mcp_server::utils::aggregation::created_since_window(
+                    chrono::Utc::now().timestamp(),
+                    *days,
+                    *since,
+                    *until,
+                )?;
+            for r in roots {
+                refuse_target_key("created-since --root", r)?;
+            }
+            let report = workflowy_mcp_server::workflows::created_since_via_export(
+                &client, roots, since_secs, until_secs, *limit,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Cmd::RecentChanges { root, hours, depth, limit } => {
             // SECONDS: the API timestamps nodes in unix seconds; a millisecond
@@ -3272,6 +3310,7 @@ mod tests {
             ("list_upcoming", "upcoming"),
             ("daily_review", "daily-review"),
             ("get_recent_changes", "recent-changes"),
+            ("created_since", "created-since"),
             ("get_project_summary", "project-summary"),
             ("insert_content", "insert"),
             ("smart_insert", "smart-insert"),
@@ -3585,6 +3624,23 @@ mod tests {
         }
         for id in ["11111111-2222-3333-4444-555555555555", "abcdef123456", "20261204"] {
             refuse_target_key("delete", id).expect("an id must pass");
+        }
+    }
+
+    #[test]
+    fn created_since_takes_repeated_roots_and_a_window() {
+        let parsed = Cli::try_parse_from([
+            "wflow-do", "created-since", "--root", "aaa", "--root", "bbb", "--since", "1787000000",
+            "--until", "1788000000",
+        ])
+        .expect("created-since parses");
+        match parsed.cmd {
+            Cmd::CreatedSince { roots, days, since, until, limit } => {
+                assert_eq!(roots, vec!["aaa".to_string(), "bbb".to_string()]);
+                assert_eq!((days, since, until), (None, Some(1_787_000_000), Some(1_788_000_000)));
+                assert_eq!(limit, defaults::CREATED_SINCE_DEFAULT_LIMIT);
+            }
+            _ => panic!("expected CreatedSince"),
         }
     }
 }

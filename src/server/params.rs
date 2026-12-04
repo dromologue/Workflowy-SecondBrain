@@ -339,6 +339,26 @@ pub struct DailyReviewParams {
 
 #[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(description = "Nodes CREATED in a time window, grouped under the roots that contain them, from one bulk export of the whole tree")]
+pub struct CreatedSinceParams {
+    #[schemars(description = "Look back this many days from now (default 7). Ignored when since_unix_seconds is supplied.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub days: Option<i64>,
+    #[schemars(description = "Window start, unix seconds (the API's own unit; a millisecond value is recognised by its size). Overrides days.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub since_unix_seconds: Option<i64>,
+    #[schemars(description = "Optional exclusive window end, unix seconds. Omit for now.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub until_unix_seconds: Option<i64>,
+    #[schemars(description = "Node ids (UUID or short hash) to group the answer under. Omit for the whole tree as one group. A root not in the tree read is reported present:false, never as an empty list.")]
+    pub root_ids: Option<Vec<NodeId>>,
+    #[schemars(description = "Most entries listed per root (default 200). added_count always gives the full number.")]
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 #[schemars(description = "Get recently modified nodes within a time window")]
 pub struct GetRecentChangesParams {
     #[schemars(description = "Number of days to look back (default: 7)")]

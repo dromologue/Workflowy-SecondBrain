@@ -207,6 +207,214 @@ pub fn compute_since(
     })
 }
 
+/// The window `created_since` reports on, from the caller's inputs: an
+/// explicit start (`since`, unix seconds, or milliseconds detected by
+/// magnitude) wins over `days` back from `now_secs` (default 7). `until`,
+/// when given, is an exclusive end in the same units. Shared by the MCP tool
+/// and `wflow-do created-since` so the two cannot read the same inputs as
+/// different windows.
+pub fn created_since_window(
+    now_secs: i64,
+    days: Option<i64>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Result<(i64, Option<i64>), String> {
+    use crate::utils::date_parser::epoch_to_secs;
+    let start = match (since, days) {
+        (Some(s), _) => epoch_to_secs(s),
+        (None, Some(d)) if d < 0 => return Err(format!("days must not be negative, got {d}")),
+        (None, d) => now_secs - d.unwrap_or(7) * crate::defaults::SECONDS_PER_DAY,
+    };
+    let end = until.map(epoch_to_secs);
+    if let Some(e) = end {
+        if e <= start {
+            return Err(format!(
+                "the window is empty: until ({e}) must be after since ({start}), both unix seconds"
+            ));
+        }
+    }
+    Ok((start, end))
+}
+
+/// One node created inside a `created_since` window.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedEntry {
+    pub id: String,
+    pub name: String,
+    /// Root-to-node display path, as every other list tool gives it.
+    pub path: String,
+    /// The folders between the reported root and the node, both excluded,
+    /// outermost first: the grouping a reader wants ("Link Themes > AI")
+    /// without having to strip the root back off `path`, whose segments
+    /// are truncated. Under the whole-tree scope, every ancestor.
+    pub under_root: Vec<String>,
+    /// `createdAt`, unix seconds.
+    pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub completed: bool,
+}
+
+/// The arrivals under one requested root.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedSinceRoot {
+    /// `None` for the whole-tree scope (no roots requested).
+    pub root_id: Option<String>,
+    pub root_name: Option<String>,
+    pub root_path: Option<String>,
+    /// False when the root is not in the tree that was read: absent, or
+    /// withheld by the exclusion set. "Could not look" is reported as such,
+    /// never as an empty week.
+    pub present: bool,
+    /// Every node under the root, arrivals or not: the size of the surface
+    /// the arrivals are counted against.
+    pub descendants: usize,
+    /// Nodes under the root created in the window, before `limit`.
+    pub added_count: usize,
+    /// True when `added` was cut at `limit`.
+    pub truncated: bool,
+    /// Oldest first, capped at `limit`.
+    pub added: Vec<CreatedEntry>,
+}
+
+/// What `compute_created_since` reports.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedSince {
+    pub since_unix_seconds: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until_unix_seconds: Option<i64>,
+    /// Nodes read, after any exclusions.
+    pub scanned: usize,
+    /// Sum of `added_count` over the roots. A node under two requested
+    /// roots counts under each.
+    pub count: usize,
+    pub roots: Vec<CreatedSinceRoot>,
+}
+
+/// Nodes CREATED in `[since_secs, until_secs)`, grouped under `roots`.
+///
+/// Keyed on `createdAt`, which no other list tool reads:
+/// `compute_recent_changes` keys on `modifiedAt`, so a node retitled this
+/// week and a node added this week are the same to it, and an answer to
+/// "what arrived" built on it reports edits as arrivals.
+///
+/// Built for a COMPLETE tree (`WorkflowyClient::export_all`). A bounded walk
+/// stops quietly at its budget on a large subtree, and an under-read week
+/// cannot be told from a quiet one. Each root's membership comes from one
+/// descent through a children map, so the cost is linear in the tree per
+/// root. An empty `roots` reports the whole input as one block.
+pub fn compute_created_since(
+    nodes: &[WorkflowyNode],
+    roots: &[String],
+    since_secs: i64,
+    until_secs: Option<i64>,
+    limit: usize,
+) -> CreatedSince {
+    use crate::utils::html::render_display;
+    use std::collections::{HashMap, HashSet};
+
+    let map = build_node_map(nodes);
+    let mut children: HashMap<&str, Vec<&WorkflowyNode>> = HashMap::new();
+    for n in nodes {
+        if let Some(p) = n.parent_id.as_deref() {
+            children.entry(p).or_default().push(n);
+        }
+    }
+    let in_window = |n: &WorkflowyNode| {
+        n.created_at
+            .is_some_and(|c| c >= since_secs && until_secs.is_none_or(|u| c < u))
+    };
+    // Folders between `root` (exclusive; `None` = the top) and `n`
+    // (exclusive), outermost first. The seen-set is the cycle guard.
+    let under_root = |n: &WorkflowyNode, root: Option<&str>| -> Vec<String> {
+        let mut segs = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut cur = n.parent_id.as_deref();
+        while let Some(pid) = cur {
+            if Some(pid) == root || !seen.insert(pid) {
+                break;
+            }
+            match map.get(pid) {
+                Some(parent) => {
+                    segs.push(render_display(&parent.name));
+                    cur = parent.parent_id.as_deref();
+                }
+                None => break,
+            }
+        }
+        segs.reverse();
+        segs
+    };
+    let entry = |n: &WorkflowyNode, root: Option<&str>| CreatedEntry {
+        id: n.id.clone(),
+        name: render_display(&n.name),
+        path: build_node_path_with_map(&n.id, &map),
+        under_root: under_root(n, root),
+        created_at: n.created_at.unwrap_or_default(),
+        modified_at: n.last_modified,
+        description: n.description.as_deref().map(render_display),
+        parent_id: n.parent_id.clone(),
+        completed: is_completed(n),
+    };
+    // Members of one scope, root excluded; `None` = every node.
+    let members = |root: Option<&str>| -> Vec<&WorkflowyNode> {
+        let Some(root) = root else {
+            return nodes.iter().collect();
+        };
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::from([root]);
+        let mut stack: Vec<&str> = vec![root];
+        while let Some(id) = stack.pop() {
+            for kid in children.get(id).into_iter().flatten() {
+                if seen.insert(kid.id.as_str()) {
+                    out.push(*kid);
+                    stack.push(kid.id.as_str());
+                }
+            }
+        }
+        out
+    };
+
+    let scopes: Vec<Option<&str>> = if roots.is_empty() {
+        vec![None]
+    } else {
+        roots.iter().map(|r| Some(r.as_str())).collect()
+    };
+    let mut blocks = Vec::with_capacity(scopes.len());
+    let mut count = 0usize;
+    for root in scopes {
+        let root_node = root.and_then(|r| map.get(r).copied());
+        let present = root.is_none() || root_node.is_some();
+        let scope_nodes = if present { members(root) } else { Vec::new() };
+        let mut added: Vec<&WorkflowyNode> =
+            scope_nodes.iter().copied().filter(|n| in_window(n)).collect();
+        added.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let added_count = added.len();
+        count += added_count;
+        blocks.push(CreatedSinceRoot {
+            root_id: root.map(str::to_string),
+            root_name: root_node.map(|n| render_display(&n.name)),
+            root_path: root_node.map(|n| build_node_path_with_map(&n.id, &map)),
+            present,
+            descendants: scope_nodes.len(),
+            added_count,
+            truncated: added_count > limit,
+            added: added.into_iter().take(limit).map(|n| entry(n, root)).collect(),
+        });
+    }
+    CreatedSince {
+        since_unix_seconds: since_secs,
+        until_unix_seconds: until_secs,
+        scanned: nodes.len(),
+        count,
+        roots: blocks,
+    }
+}
+
 /// Filter nodes to todos matching the given status (`all` /
 /// `pending` / `completed`) and optional substring query (case-
 /// insensitive, matched against name + description). Result capped
@@ -929,5 +1137,82 @@ mod tests {
         assert_eq!(review.summary.overdue_count, 1);
         assert_eq!(review.summary.pending_todos, 3);
         assert_eq!(review.summary.modified_today, 1);
+    }
+
+    fn created(id: &str, name: &str, parent: Option<&str>, created: i64) -> WorkflowyNode {
+        WorkflowyNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            parent_id: parent.map(String::from),
+            created_at: Some(created),
+            ..Default::default()
+        }
+    }
+
+    /// A node edited in the window is not a node added in it. Only
+    /// `createdAt` decides, the window's end is exclusive, the descendant
+    /// count covers the whole surface, and `under_root` excludes both ends.
+    #[test]
+    fn created_since_counts_additions_not_edits() {
+        let mut edited = created("edited", "old link, retitled", Some("folder"), 1_700_500_000);
+        edited.last_modified = Some(1_787_900_100);
+        let nodes = vec![
+            created("root", "Links", None, 1_700_000_000),
+            created("folder", "<b>Theme</b> AI", Some("root"), 1_700_000_000),
+            created("added", "new link", Some("folder"), 1_787_900_000),
+            created("late", "after the window", Some("folder"), 1_788_000_000),
+            edited,
+        ];
+        let out = compute_created_since(&nodes, &["root".into()], 1_787_800_000, Some(1_788_000_000), 50);
+        assert_eq!(out.count, 1);
+        let block = &out.roots[0];
+        assert!(block.present);
+        assert_eq!(block.descendants, 4, "folder, added, late, edited");
+        assert_eq!(block.added[0].id, "added");
+        assert_eq!(block.added[0].under_root, vec!["Theme AI".to_string()], "rendered, root and node excluded");
+        assert_eq!(block.root_name.as_deref(), Some("Links"));
+    }
+
+    /// "Could not look" is not "nothing was added".
+    #[test]
+    fn created_since_reports_a_missing_root_as_absent() {
+        let nodes = vec![created("a", "elsewhere", None, 1_787_900_000)];
+        let out = compute_created_since(&nodes, &["gone".into()], 1_787_800_000, None, 50);
+        assert!(!out.roots[0].present);
+        assert_eq!(out.roots[0].added_count, 0);
+        assert_eq!(out.count, 0);
+    }
+
+    /// `limit` caps each root's list, oldest first, while `added_count`
+    /// keeps the true total and `truncated` says the list was cut. With no
+    /// roots the whole tree is one block.
+    #[test]
+    fn created_since_caps_per_root_and_reads_the_whole_tree_without_roots() {
+        let mut nodes = vec![created("root", "Inbox", None, 1)];
+        for i in 0..5 {
+            nodes.push(created(&format!("n{i}"), "item", Some("root"), 1_787_900_000 + i));
+        }
+        let out = compute_created_since(&nodes, &["root".into()], 1_787_800_000, None, 2);
+        let block = &out.roots[0];
+        assert_eq!((block.added_count, block.added.len(), block.truncated), (5, 2, true));
+        assert_eq!(block.added[0].id, "n0");
+        let whole = compute_created_since(&nodes, &[], 1_787_800_000, None, 50);
+        assert_eq!(whole.roots[0].root_id, None);
+        assert_eq!(whole.roots[0].descendants, 6);
+        assert_eq!(whole.count, 5);
+    }
+
+    #[test]
+    fn created_since_window_prefers_since_and_refuses_an_empty_window() {
+        let now = 1_788_000_000;
+        assert_eq!(created_since_window(now, None, None, None), Ok((now - 7 * 86_400, None)));
+        assert_eq!(created_since_window(now, Some(1), None, None), Ok((now - 86_400, None)));
+        assert_eq!(
+            created_since_window(now, Some(30), Some(1_787_000_000_000), None),
+            Ok((1_787_000_000, None)),
+            "an explicit start wins, and milliseconds are read as such"
+        );
+        assert!(created_since_window(now, Some(-1), None, None).is_err());
+        assert!(created_since_window(now, None, Some(1_787_000_000), Some(1_787_000_000)).is_err());
     }
 }
