@@ -274,6 +274,6 @@ cargo build --release      # Optimized binary (LTO enabled)
 - [ ] Add batch_operations, submit_job, get_job_status
 
 ### Low Priority
-- [ ] CLI tools (task_map)
+- [x] CLI tools (task_map): the stub was removed on 2026-12-04; `wflow-do` is the CLI
 - [ ] Performance optimization
 - [ ] Metrics/monitoring exports

@@ -10,10 +10,6 @@ name = "workflowy-mcp-server"
 path = "src/main.rs"
 
 [[bin]]
-name = "task-map"
-path = "src/cli/task_map.rs"
-
-[[bin]]
 name = "wflow-do"
 path = "src/bin/wflow_do.rs"
 
