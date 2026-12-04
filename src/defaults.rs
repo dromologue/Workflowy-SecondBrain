@@ -476,7 +476,6 @@ pub const NON_DIAGNOSTIC_MCP_TOOLS: &[&str] = &[
     "audit_mirrors",
     "create_mirror",
     "review",
-    "convert_markdown",
 ];
 
 /// TTL for `create_node` idempotency-key entries (10 min). The window must

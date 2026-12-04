@@ -137,10 +137,9 @@ pub use crate::utils::error_class::ProximateCause;
 /// Diagnostics — `health_check`, `workflowy_status`, `cancel_all`,
 /// `get_recent_tool_calls`, `build_name_index` — keep `record_op!`
 /// alone because they own short, custom budgets that predate the
-/// taxonomy. `convert_markdown` (pure local transform) and
-/// `create_mirror` (stub) round out the carve-out, plus
-/// `insert_content` (whose inline budget produces a partial-success
-/// resume payload that the wrapper would short-circuit).
+/// taxonomy. `insert_content` is the remaining carve-out (its inline
+/// budget produces a partial-success resume payload that the wrapper
+/// would short-circuit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolKind {
     /// Single-node read (`get_node`, `list_children`, `since`). Budget:
@@ -3844,159 +3843,6 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "Convert markdown to Workflowy-compatible 2-space indented text format. Handles headers, lists, code blocks, blockquotes, and tables.")]
-    async fn convert_markdown(
-        &self,
-        Parameters(params): Parameters<ConvertMarkdownParams>,
-    ) -> Result<CallToolResult, McpError> {
-        record_op!(self, "convert_markdown", params, {
-        let analyze_only = params.analyze_only.unwrap_or(false);
-        info!(analyze_only, "Converting markdown");
-
-        let mut output_lines: Vec<String> = Vec::new();
-        let mut current_indent = 0usize;
-        let mut in_code_block = false;
-        let mut code_lang = String::new();
-        let mut code_lines: Vec<String> = Vec::new();
-        let mut stats = json!({
-            "headers": 0, "list_items": 0, "code_blocks": 0,
-            "tables": 0, "blockquotes": 0, "paragraphs": 0
-        });
-
-        for line in params.markdown.lines() {
-            // Code block toggle
-            if line.trim_start().starts_with("```") {
-                if in_code_block {
-                    // End code block
-                    let indent = "  ".repeat(current_indent);
-                    let label = if code_lang.is_empty() { "Code".to_string() } else { format!("Code: {}", code_lang) };
-                    output_lines.push(format!("{}[{}]", indent, label));
-                    for cl in &code_lines {
-                        output_lines.push(format!("{}  {}", indent, cl));
-                    }
-                    code_lines.clear();
-                    code_lang.clear();
-                    in_code_block = false;
-                    *stats.get_mut("code_blocks").unwrap() = json!(stats["code_blocks"].as_i64().unwrap() + 1);
-                } else {
-                    in_code_block = true;
-                    code_lang = line.trim_start().trim_start_matches('`').trim().to_string();
-                }
-                continue;
-            }
-            if in_code_block {
-                code_lines.push(line.to_string());
-                continue;
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() { continue; }
-
-            // ATX headers
-            if let Some(rest) = trimmed.strip_prefix('#') {
-                let level = 1 + rest.chars().take_while(|c| *c == '#').count();
-                let text = rest.trim_start_matches('#').trim();
-                if !text.is_empty() {
-                    current_indent = (level - 1).min(9);
-                    let indent = "  ".repeat(current_indent);
-                    output_lines.push(format!("{}{}", indent, text));
-                    *stats.get_mut("headers").unwrap() = json!(stats["headers"].as_i64().unwrap() + 1);
-                }
-                continue;
-            }
-
-            // Blockquotes
-            if trimmed.starts_with('>') {
-                let text = trimmed.trim_start_matches('>').trim();
-                let indent = "  ".repeat(current_indent + 1);
-                output_lines.push(format!("{}> {}", indent, text));
-                *stats.get_mut("blockquotes").unwrap() = json!(stats["blockquotes"].as_i64().unwrap() + 1);
-                continue;
-            }
-
-            // Horizontal rules
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                let indent = "  ".repeat(current_indent);
-                output_lines.push(format!("{}---", indent));
-                continue;
-            }
-
-            // Unordered lists
-            if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-                let leading = line.len() - line.trim_start().len();
-                let list_indent = current_indent + (leading / 2) + 1;
-                let text = &trimmed[2..];
-                let indent = "  ".repeat(list_indent);
-                output_lines.push(format!("{}{}", indent, text));
-                *stats.get_mut("list_items").unwrap() = json!(stats["list_items"].as_i64().unwrap() + 1);
-                continue;
-            }
-
-            // Ordered lists
-            if let Some(pos) = trimmed.find(". ") {
-                if pos <= 3 && trimmed[..pos].chars().all(|c| c.is_ascii_digit()) {
-                    let leading = line.len() - line.trim_start().len();
-                    let list_indent = current_indent + (leading / 2) + 1;
-                    let text = &trimmed[pos + 2..];
-                    let indent = "  ".repeat(list_indent);
-                    output_lines.push(format!("{}{}", indent, text));
-                    *stats.get_mut("list_items").unwrap() = json!(stats["list_items"].as_i64().unwrap() + 1);
-                    continue;
-                }
-            }
-
-            // Table rows (pipe-delimited)
-            if trimmed.starts_with('|') && trimmed.ends_with('|') {
-                // Skip separator rows
-                if trimmed.contains("---") { continue; }
-                let cells: Vec<&str> = trimmed.split('|').filter(|s| !s.trim().is_empty()).map(|s| s.trim()).collect();
-                let indent = "  ".repeat(current_indent + 1);
-                for cell in &cells {
-                    output_lines.push(format!("{}{}", indent, cell));
-                }
-                *stats.get_mut("tables").unwrap() = json!(stats["tables"].as_i64().unwrap() + 1);
-                continue;
-            }
-
-            // Plain paragraph
-            let indent = "  ".repeat(current_indent);
-            output_lines.push(format!("{}{}", indent, trimmed));
-            *stats.get_mut("paragraphs").unwrap() = json!(stats["paragraphs"].as_i64().unwrap() + 1);
-        }
-
-        // Close unclosed code block
-        if in_code_block && !code_lines.is_empty() {
-            let indent = "  ".repeat(current_indent);
-            let label = if code_lang.is_empty() { "Code".to_string() } else { format!("Code: {}", code_lang) };
-            output_lines.push(format!("{}[{}]", indent, label));
-            for cl in &code_lines {
-                output_lines.push(format!("{}  {}", indent, cl));
-            }
-            *stats.get_mut("code_blocks").unwrap() = json!(stats["code_blocks"].as_i64().unwrap() + 1);
-        }
-
-        let content = output_lines.join("\n");
-        let node_count = output_lines.len();
-
-        stats["original_lines"] = json!(params.markdown.lines().count());
-        stats["output_lines"] = json!(node_count);
-
-        if analyze_only {
-            let result = json!({ "analyze_only": true, "node_count": node_count, "stats": stats });
-            return Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]));
-        }
-
-        let result = json!({
-            "success": true,
-            "content": content,
-            "node_count": node_count,
-            "stats": stats,
-            "usage_hint": "Pass the 'content' field to insert_content to add to Workflowy"
-        });
-        Ok(CallToolResult::success(vec![ContentBlock::text(result.to_string())]))
-        })
-    }
-
     #[tool(description = "Quick diagnostic. Calls the Workflowy API with a short budget (one in-budget retry on transient failure) to confirm reachability and reports cache/name-index sizes. Surfaces `authenticated` (independent of probe success — driven by recent 401/403, not timeouts) and `last_successful_api_call_ms_ago` so callers can distinguish a one-shot blip from a sustained outage. Sub-second regardless of tree size; use this to decide whether a larger tool call will succeed. **Rate-limit discipline:** when the response carries `degraded_kind = \"rate_limited\"` and a non-null `retry_after_remaining_ms`, the upstream is throttling this account — do NOT poll this tool again until that many milliseconds have elapsed. The probe is single-flighted and suppressed inside an open `retry_after` window precisely so polling does not consume the quota you are waiting to recover, but spamming it still wastes the caller's own time.")]
     async fn health_check(
         &self,
@@ -5736,7 +5582,6 @@ Content creation & editing:
 - bulk_tag: Apply one tag to many node IDs in parallel
 - duplicate_node: Deep-copy a node subtree
 - create_from_template: Copy template with {{variable}} substitution
-- convert_markdown: Convert markdown to Workflowy format
 - export_subtree: Export as OPML | Markdown | JSON
 - create_mirror: Create a convention-based mirror (duplicate node + `mirror_of:` note; does not live-sync — Workflowy's REST API exposes no native mirror primitive). Supports `dry_run=true` for a no-write preview.
 
@@ -6203,7 +6048,6 @@ mod tests {
             "duplicate_node",
             "create_from_template",
             "bulk_update",
-            "convert_markdown",
             "complete_node",
         ];
 
@@ -6416,25 +6260,6 @@ mod tests {
         assert_eq!(params.operation, "complete");
         assert_eq!(params.query, None);
         assert_eq!(params.dry_run, None);
-    }
-
-    #[test]
-    fn test_convert_markdown_params() {
-        let params: ConvertMarkdownParams = serde_json::from_value(json!({
-            "markdown": "# Hello\n\n- Item 1\n- Item 2",
-            "analyze_only": true
-        })).unwrap();
-        assert!(params.markdown.contains("# Hello"));
-        assert_eq!(params.analyze_only, Some(true));
-    }
-
-    #[test]
-    fn test_convert_markdown_params_minimal() {
-        let params: ConvertMarkdownParams = serde_json::from_value(json!({
-            "markdown": "Just text"
-        })).unwrap();
-        assert_eq!(params.markdown, "Just text");
-        assert_eq!(params.analyze_only, None);
     }
 
     // --- Truncation banner ---

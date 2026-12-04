@@ -99,7 +99,6 @@ const WORKFLOWY_TOOLS_AVAILABLE_TO_EVALS: &[&str] = &[
     "find_by_tag_and_path",
     "export_subtree",
     "create_mirror",
-    "convert_markdown",
     "smart_insert",
     "duplicate_node",
     "create_from_template",

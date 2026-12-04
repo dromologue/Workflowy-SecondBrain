@@ -3278,9 +3278,9 @@ mod tests {
     /// caught here at build time — the audit list is the source of truth.
     #[test]
     fn cli_covers_every_non_diagnostic_mcp_tool() {
-        // Every non-diagnostic MCP tool has a CLI counterpart.
-        // `convert_markdown` is a pure local transform with no API and is
-        // intentionally excluded. (`create_mirror` was a stub through
+        // Every non-diagnostic MCP tool has a CLI counterpart, with no
+        // exclusions since `convert_markdown` was retired in 3.0 (the API
+        // parses markdown in `name` on every write). (`create_mirror` was a stub through
         // 2026-05-04; the failure-report follow-up replaced it with a
         // real implementation, and the `create-mirror` CLI subcommand
         // landed in the same commit.) Diagnostics that exist only
@@ -3345,13 +3345,7 @@ mod tests {
         // Tie the pair list to the single-source non-diagnostic catalogue so the
         // two cannot drift: every non-diagnostic tool must appear here AND a new
         // non-diagnostic tool added to the catalogue must land its CLI pair.
-        // `convert_markdown` is the one documented exclusion — a pure local
-        // transform with no API surface, so it has no CLI subcommand (it is still
-        // a non-diagnostic tool the skill's allowed-tools must list).
         for tool in workflowy_mcp_server::defaults::NON_DIAGNOSTIC_MCP_TOOLS {
-            if *tool == "convert_markdown" {
-                continue;
-            }
             assert!(
                 expected_pairs.iter().any(|(m, _)| m == tool),
                 "non-diagnostic tool `{}` (defaults::NON_DIAGNOSTIC_MCP_TOOLS) has no \

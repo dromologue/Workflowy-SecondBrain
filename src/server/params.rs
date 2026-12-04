@@ -512,16 +512,6 @@ pub struct BulkUpdateParams {
     pub max_depth: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Convert markdown to Workflowy-compatible indented text format")]
-pub struct ConvertMarkdownParams {
-    #[schemars(description = "Markdown content to convert")]
-    pub markdown: String,
-    #[schemars(description = "If true, only return stats without converting (default: false)")]
-    pub analyze_only: Option<bool>,
-}
-
 #[derive(Debug, Deserialize, JsonSchema, Default, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Quick diagnostic: verify Workflowy API reachability without a tree walk")]
