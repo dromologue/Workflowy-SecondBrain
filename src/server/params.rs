@@ -62,7 +62,7 @@ pub struct SearchNodesParams {
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Get a specific node by its ID")]
 pub struct GetNodeParams {
-    #[schemars(description = "The node to retrieve: a UUID or short hash. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD), or a custom key from list_targets.")]
+    #[schemars(description = "The node to retrieve: a UUID or short hash. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub node_id: NodeId,
 }
 
@@ -82,7 +82,7 @@ pub struct CreateNodeParams {
     /// stripped or coerced the parameter strand a write at the root
     /// undetected. The success message names the resolved parent so the
     /// caller can audit placement.
-    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD), or a custom key from list_targets.")]
+    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub parent_id: NodeId,
     /// Sibling placement, sent as the API's `position` field, which it
     /// honours (measured 2026-12-04). A create with no position lands at the
@@ -168,7 +168,7 @@ pub struct CompleteNodeParams {
 pub struct MoveNodeParams {
     #[schemars(description = "The UUID of the node to move")]
     pub node_id: NodeId,
-    #[schemars(description = "The new parent: a UUID or short hash. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD), or a custom key from list_targets.")]
+    #[schemars(description = "The new parent: a UUID or short hash. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub new_parent_id: NodeId,
     /// Placement under the new parent, sent as the API's `position` field.
     /// Honoured within the same parent too (measured 2026-12-04), so this
@@ -197,7 +197,7 @@ pub struct GetChildrenParams {
     /// symptom to callers (correctly) sending `parent_id`, which serde
     /// silently dropped before `deny_unknown_fields` was wired in.
     #[serde(default, alias = "parent_id")]
-    #[schemars(description = "Parent node ID (UUID or short hash). Omit OR pass null to list the workspace root's top-level nodes. Accepts `parent_id` as an alias. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD), or a custom key from list_targets.")]
+    #[schemars(description = "Parent node ID (UUID or short hash). Omit OR pass null to list the workspace root's top-level nodes. Accepts `parent_id` as an alias. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub node_id: Option<NodeId>,
 }
 
@@ -238,7 +238,7 @@ pub struct InsertContentParams {
     /// batch_create_nodes, insert_content, create_mirror) to required
     /// `NodeId` with `""`-means-root, so the surfaces stay symmetric AND
     /// the null/stripped-parameter misroute is closed.
-    #[schemars(description = "Required parent node ID to insert content under (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD), or a custom key from list_targets.")]
+    #[schemars(description = "Required parent node ID to insert content under (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub parent_id: NodeId,
     #[schemars(description = "Content in 2-space indented text format. Each line becomes a node, indentation creates hierarchy")]
     pub content: String,
@@ -296,7 +296,7 @@ pub struct SmartInsertParams {
     /// Skip the search and insert under this node or target key. Lets a
     /// caller write to `today` or `inbox` in one call.
     #[serde(default)]
-    #[schemars(description = "Insert under this node instead of searching: a UUID, a short hash, or a Workflowy target key (inbox, today, tomorrow, next_week, calendar, YYYY, YYYY-MM, YYYY-MM-DD, or a custom key from list_targets). Exactly one of search_query and target_id is required.")]
+    #[schemars(description = "Insert under this node instead of searching: a UUID, a short hash, or a Workflowy target key (inbox, today, tomorrow, next_week, calendar, YYYY, YYYY-MM, YYYY-MM-DD); not a custom shortcut key. Exactly one of search_query and target_id is required.")]
     pub target_id: Option<NodeId>,
     #[schemars(description = "Content in 2-space indented text format to insert")]
     pub content: String,
@@ -551,7 +551,7 @@ pub struct BatchCreateOpParams {
     /// Pass empty string `""` for workspace root; UUID / short hash to
     /// scope. Omitting or `null` is rejected at the wire with a
     /// field-named error.
-    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD), or a custom key from list_targets.")]
+    #[schemars(description = "Required parent node ID (UUID or short hash). Pass empty string \"\" for workspace root; omitting or null is rejected. May also be a Workflowy target key the API resolves: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD). A custom shortcut key is not accepted: find the node list_targets names and pass its id.")]
     pub parent_id: NodeId,
     #[serde(default, alias = "layout")]
     #[schemars(description = "Optional node type: bullets | todo | h1 | h2 | h3 | code-block | quote-block, sent as the API's layoutMode. Accepts `layout` as an alias. The API also infers a type from a markdown prefix in the name.")]

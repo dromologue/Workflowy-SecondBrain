@@ -5493,7 +5493,7 @@ impl WorkflowyMcpServer {
         })
     }
 
-    #[tool(description = "List the target keys Workflowy accepts in place of a node id: the system targets (inbox, today, tomorrow, next_week, calendar) and this account's custom shortcut keys, each with the name of the node it resolves to. A key can be passed wherever a PARENT is expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, move_node new_parent_id, transaction parents) and to the read-only get_node and list_children; never to a tool that deletes, edits, completes or moves the node it names. Calendar literals (YYYY, YYYY-MM, YYYY-MM-DD) are accepted too and are not listed.")]
+    #[tool(description = "List the target keys Workflowy accepts in place of a node id: the system targets (inbox, today, tomorrow, next_week, calendar) and this account's custom shortcut keys, each with the name of the node it resolves to. A system key can be passed wherever a PARENT is expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, move_node new_parent_id, transaction parents) and to the read-only get_node and list_children; never to a tool that deletes, edits, completes or moves the node it names. Calendar literals (YYYY, YYYY-MM, YYYY-MM-DD) are accepted too and are not listed. A custom shortcut key is listed but not accepted as a parameter: the server cannot tell it from a mistyped id, so find the node it names and pass that node's id.")]
     async fn list_targets(
         &self,
         Parameters(params): Parameters<ListTargetsParams>,
@@ -5556,7 +5556,7 @@ impl ServerHandler for WorkflowyMcpServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "I manage Workflowy content. Node IDs accept either full UUIDs or 12-char short hashes (the trailing 12 hex of a UUID, as used in Workflowy URLs). Where a PARENT is expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, move_node new_parent_id, transaction parents, duplicate_node / create_from_template target_parent_id) and on the read-only get_node and list_children, a Workflowy target key also works: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD) or a custom key from list_targets. Target keys are refused wherever the id names the node an operation deletes, edits, completes, moves or un-mirrors. Placement is `position`: \"top\", \"bottom\" or a 0-based index, which the API honours (`priority` is a deprecated alias; the API discards it). Timestamps are unix SECONDS.
+            "I manage Workflowy content. Node IDs accept either full UUIDs or 12-char short hashes (the trailing 12 hex of a UUID, as used in Workflowy URLs). Where a PARENT is expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, move_node new_parent_id, transaction parents, duplicate_node / create_from_template target_parent_id) and on the read-only get_node and list_children, a Workflowy target key also works: inbox, today, tomorrow, next_week, calendar, or a date (YYYY, YYYY-MM, YYYY-MM-DD); a custom shortcut key from list_targets is not accepted, so pass the id of the node it names. Target keys are refused wherever the id names the node an operation deletes, edits, completes, moves or un-mirrors. Placement is `position`: \"top\", \"bottom\" or a 0-based index, which the API honours (`priority` is a deprecated alias; the API discards it). Timestamps are unix SECONDS.
 
 Search & Navigation:
 - search_nodes: Search by text query (use parent_id + max_depth to scope on large trees)
@@ -12525,6 +12525,35 @@ mod load_tests {
             .expect("a target-key parent must be accepted");
         let text = body_text(&result);
         assert!(text.contains("scope_resolved: target:today"), "got: {text}");
+    }
+
+    /// A custom shortcut key (`list_targets` type `shortcut`) is NOT a
+    /// target key to this server: it cannot be told from a mistyped id, so
+    /// it reaches the id validator and is refused there, before any request.
+    /// The tool descriptions and docs say so; this pins them to the code.
+    #[tokio::test]
+    async fn custom_shortcut_key_parent_is_refused_before_any_request() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        let server = server_against(&mock).await;
+        let err = server
+            .create_node(Parameters(CreateNodeParams {
+                name: "note".to_string(),
+                description: None,
+                parent_id: NodeId::from("work"),
+                position: None,
+                priority: None,
+                layout_mode: None,
+                idempotency_key: None,
+            }))
+            .await
+            .expect_err("a custom shortcut key must not be accepted as a parent");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(!crate::defaults::is_workflowy_target_key("work"));
     }
 
     /// 3.0 default: `create_mirror` makes a NATIVE mirror through

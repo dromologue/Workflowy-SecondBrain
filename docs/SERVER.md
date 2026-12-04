@@ -144,9 +144,9 @@ Highlights worth knowing before you need them:
   `priority`, which it discards, survives only as a deprecated alias.
   `insert_content` lands a page in input order, at the bottom by default.
 - **Target keys where a parent goes.** `inbox`, `today`, `tomorrow`,
-  `next_week`, `calendar`, a date (`2026-12-04`) or one of the account's own
-  shortcut keys (`list_targets` names them) can stand in for a parent id, and
-  the API resolves it. They are refused wherever the id names a node being
+  `next_week`, `calendar` or a date (`2026-12-04`) can stand in for a parent
+  id, and the API resolves it. The account's own shortcut keys are listed by
+  `list_targets` but not accepted; pass the id of the node a shortcut names. They are refused wherever the id names a node being
   deleted, edited, completed, moved or un-mirrored.
 - **Native mirrors.** `create_mirror` makes a real Workflowy mirror: one node
   shown in two places, which cannot drift. `remove_mirror` takes one down

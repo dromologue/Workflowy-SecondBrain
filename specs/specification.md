@@ -66,11 +66,13 @@ had no recorded calls.
 ### Target keys and placement (3.0)
 
 Measured on production 2026-12-04. A target key (`inbox`, `today`,
-`tomorrow`, `next_week`, `calendar`, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or a
-custom shortcut key from `list_targets`) is accepted where a parent is
-expected and on the read-only `get_node`/`list_children`, and refused by
+`tomorrow`, `next_week`, `calendar`, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`) is
+accepted where a parent is expected and on the read-only `get_node`/`list_children`, and refused by
 name wherever the id names the node an operation deletes, edits,
 completes, moves or un-mirrors (`destructive_targets_never_accept_target_keys`).
+A custom shortcut key from `list_targets` is not accepted anywhere: the
+server cannot tell it from a mistyped id, so the caller passes the id of the
+node it names.
 Placement is `position` (`top`, `bottom`, a 0-based index), which the API
 honours on create and move, within the same parent too; `priority` is a
 deprecated alias, because the API discards it. Every API timestamp is unix
