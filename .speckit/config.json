@@ -9,9 +9,12 @@
   "principles": {
     "architecture": "specs/principles-architecture.md",
     "development": "specs/principles-development.md",
-    "security": "specs/principles-security.md"
+    "security": "specs/principles-security.md",
+    "mcp": "specs/principles-mcp.md"
   },
-  "agents": ["claude"],
+  "agents": [
+    "claude"
+  ],
   "created": "2026-01-10",
-  "lastUpdated": "2026-01-21"
+  "lastUpdated": "2026-12-04"
 }

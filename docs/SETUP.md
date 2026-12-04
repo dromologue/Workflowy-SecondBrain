@@ -36,10 +36,14 @@ cd ~/code/workflowy-mcp-server
 cargo build --release
 ```
 
-Create a `.env` in the repo root:
+The key gives full access to the user's outline. Prefer the MCP host's `env`
+block (Step 2) or the user's shell profile; a `.env` in the repo root also
+works for a binary launched from that directory, and git ignores it. Never
+put the key on a command line as a literal, and never commit it. Enable the
+repository's hooks, which refuse a commit that would publish it:
 
 ```bash
-WORKFLOWY_API_KEY=<the user's API token>
+git config core.hooksPath .githooks
 ```
 
 Optional environment variables (no machine-specific defaults — the
@@ -169,17 +173,25 @@ The MCP server walks lazily when a short-hash misses its cache. On large trees (
 
 First, identify the user's top-level subtree UUIDs (already cached in `$SECONDBRAIN_DIR/memory/workflowy_node_links.md` from Step 3). Then:
 
+The recommended pass reads the whole tree in one bulk export, so nothing can be
+skipped or time out:
+
+```bash
+~/code/workflowy-mcp-server/target/release/wflow-do reindex --full-export
+```
+
+WorkFlowy allows the export about once a minute; schedule it, never loop it.
+To extend coverage of named subtrees without a full export, use the patient
+walk instead:
+
 ```bash
 ~/code/workflowy-mcp-server/target/release/wflow-do reindex \
   --timeout-secs 0 --patient \
   --root <Tasks-UUID> \
-  --root <Inbox-UUID> \
-  --root <Reading-List-UUID> \
-  --root <Distillations-UUID> \
-  --root <any-other-major-subtree-UUIDs>
+  --root <Inbox-UUID>
 ```
 
-The two flags are what make this pass coverage-complete: `--patient` retries rate-limited branches in waves instead of dropping them, and `--timeout-secs 0` removes the per-root deadline so the patience can complete (the default is the interactive 20-second budget — `RESOLVE_WALK_TIMEOUT_MS` — which on a large tree produces a silently partial index; a patient walk on a budget quietly stops being patient, and the CLI warns about the combination). A full pass for a half-dozen large roots can take several minutes per root; that is the intended trade. The CLI hydrates from the existing index file at `$WORKFLOWY_INDEX_PATH`, walks each root, and saves the merged index back. Re-run the same command later to extend coverage; the persistent index makes the work cumulative. **Schedule this same command nightly (cron / launchd)** — the server has no in-process background refresher, so the scheduled reindex is the convergence mechanism.
+For the walk, the two flags are what make the pass coverage-complete: `--patient` retries rate-limited branches in waves instead of dropping them, and `--timeout-secs 0` removes the per-root deadline so the patience can complete (the default is the interactive 20-second budget — `RESOLVE_WALK_TIMEOUT_MS` — which on a large tree produces a silently partial index; a patient walk on a budget quietly stops being patient, and the CLI warns about the combination). A full pass for a half-dozen large roots can take several minutes per root; that is the intended trade. The CLI hydrates from the existing index file at `$WORKFLOWY_INDEX_PATH`, walks each root, and saves the merged index back. Re-run the same command later to extend coverage; the persistent index makes the work cumulative. **Schedule this same command nightly (cron / launchd)** — the server has no in-process background refresher, so the scheduled reindex is the convergence mechanism.
 
 For smaller trees (≤ 5 k nodes) you can also ask the MCP-driven assistant to run `build_name_index allow_root_scan=true` once — equivalent in effect, just routed through MCP rather than the CLI.
 

@@ -89,21 +89,29 @@ verify with `workflowy_status` — its `name_index.persistence` block
 reports `configured: true` plus the resolved path when the server can
 see the var.
 
-Ask the user for their Workflowy API key. Then write `.env` in the repo root:
+The API key gives full read and write access to the user's whole outline.
+**Do not ask the user to paste it into this conversation.** Ask them to add
+it to their shell profile themselves (`export WORKFLOWY_API_KEY=...` in
+`~/.zshrc` or equivalent, then open a new shell), and reference the variable
+from there. Then enable the repository's hooks, which refuse any commit that
+would publish the key:
 
 ```bash
-echo "WORKFLOWY_API_KEY=<the key>" > .env
+git config core.hooksPath .githooks
 ```
 
 ### Claude Code
 
 ```bash
-claude mcp add workflowy -- $(pwd)/target/release/workflowy-mcp-server
+claude mcp add workflowy \
+  -e WORKFLOWY_API_KEY="$WORKFLOWY_API_KEY" \
+  -e SECONDBRAIN_DIR="/absolute/path/to/secondBrain" \
+  -e WORKFLOWY_INDEX_PATH="/absolute/path/to/secondBrain/memory/name_index.json" \
+  -- $(pwd)/target/release/workflowy-mcp-server
 ```
 
-After the entry is added, edit `~/.claude.json` and set the `env` block
-on the `workflowy` server so the index path and secondBrain root agree
-with Step 3:
+This writes the server's `env` block in `~/.claude.json`, which should end
+up like this, with the index path and secondBrain root agreeing with Step 3:
 
 ```json
 "env": {
@@ -144,7 +152,9 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`
 }
 ```
 
-Restart Claude Desktop.
+Claude Desktop reads the key only from this file, so the user, not you,
+should paste the key into the `WORKFLOWY_API_KEY` value. Restart Claude
+Desktop.
 
 Both env vars are optional — without them the server runs read-only-ish
 (no persistent index, the `review` tool's bucket-d skipped). They become
@@ -156,6 +166,28 @@ Ask the host to call `workflowy_status`. The response should include
 `status: "ok"`, `api_reachable: true`, and a non-zero `last_request_ms`.
 
 If the user only wanted the bare MCP, stop here.
+
+### Recommended: the `wf` CLI alongside, for lookups and ordinary edits
+
+The wflow skill uses the third-party `wf` CLI, when it is present, for
+searches and ordinary edits (adding a todo, renaming, completing, moving),
+because it answers from a local copy of the tree in milliseconds and uses no
+API allowance. The writes the method checks (claims with their sources,
+mirrors, transactions, deletes, bulk changes) still go through this server;
+`docs/SURFACES.md` has the task-by-task table. Offer it, and install it only
+if the user agrees:
+
+```bash
+curl -fsSL https://github.com/rodolfo-terriquez/workflowy-cli/releases/latest/download/install.sh | bash
+wf login              # reads WORKFLOWY_API_KEY from the environment
+wf cache:sync
+claude mcp add workflowy-cli -s user -- "$HOME/.local/bin/wf" mcp
+```
+
+The install script checks a SHA-256 checksum before it installs anything.
+The `wf` cache holds the whole tree on this machine with no way to exclude
+a subtree; say so, and keep `~/.workflowy` out of any off-machine backup.
+Without `wf`, the skill uses this server for everything.
 
 **Check before continuing:** `workflowy_status` returns healthy.
 
@@ -298,26 +330,20 @@ can't cover the full tree on a single 20-second walk (its budget,
 belongs to this step, not to interactive calls). Pre-warming the index
 makes every URL the user pastes resolve O(1) thereafter.
 
-Run the pre-warm **patient and unbudgeted** — this is the
-coverage-complete mode; the flags matter:
+Rebuild the whole index from WorkFlowy's bulk export. One request returns
+every node, so there is no walk to time out and nothing is skipped:
 
 ```bash
-~/code/workflowy-mcp-server/target/release/wflow-do reindex \
-  --timeout-secs 0 --patient \
-  --root <Tasks-UUID> \
-  --root <Inbox-UUID> \
-  --root <Reading-List-UUID> \
-  --root <Distillations-UUID>
+~/code/workflowy-mcp-server/target/release/wflow-do reindex --full-export
 ```
 
-`--patient` retries rate-limited branches in waves instead of dropping
-them, and `--timeout-secs 0` removes the per-root deadline so patience
-can actually complete (a patient walk on a budget quietly stops being
-patient; the CLI warns about the combination). Without these flags the
-walk uses the interactive 20-second default and a large tree gets a
-silently partial index. A full pass over a large workspace can take
-minutes per root — that is the point. Re-run the same command any time
-to extend coverage; the index merges on save, so the work is cumulative.
+On a large account the response runs to tens of megabytes and takes under a
+minute. WorkFlowy allows the export about once a minute, so never run it in a
+loop. Subtree exclusions (`WORKFLOWY_INDEX_EXCLUDE_SUBTREES`) still apply when
+the index is written. To extend coverage of a few named subtrees instead, use
+the patient walk: `wflow-do reindex --timeout-secs 0 --patient --root <UUID>
+--root <UUID>`; the two flags together stop a rate-limited branch being
+dropped.
 
 The CLI writes back to whatever `$WORKFLOWY_INDEX_PATH` points
 at (typically `$SECONDBRAIN_DIR/memory/name_index.json`); the running

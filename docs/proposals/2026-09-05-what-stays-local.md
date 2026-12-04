@@ -1,10 +1,31 @@
 # What stays local, and what native tooling has taken
 
-**Status: proposal, not yet decided.** Survey run 2026-09-05, re-running the
-2026-08-17 pass in [`../SURFACES.md`](../SURFACES.md). If accepted, the
-conclusions fold into that document and this file becomes a record of the
-reasoning. The test applied throughout is the one that was asked for: keep a
-capability here only where a native tool cannot do something we actually need.
+**Status: resolved 2026-12-04; kept as the record of the reasoning.** The
+December review applied the test this proposal set out (keep a capability here
+only where a native tool cannot do what the method needs) and folded the
+outcome into [`../SURFACES.md`](../SURFACES.md). What was decided:
+
+- `convert_markdown` is retired in 3.0, because WorkFlowy parses markdown on
+  every write. `duplicate_node`, `create_from_template` and
+  `get_recent_tool_calls` stay: no WorkFlowy feature replaces them, and removing
+  a tool costs every caller more than keeping an unused one costs anyone.
+- The routing change proposed below is adopted: `wf` for lookups, this server
+  for the method's writes and for notes, the desktop MCP for attachments.
+- The two developments named under "What would change the answer" were
+  re-measured. Native mirrors now read back fully on production, so
+  `create_mirror` makes them by default. The desktop MCP still has no note
+  field, so the structural reason for this server remains.
+- One thing this proposal did not foresee: WorkFlowy discards `priority` and
+  honours `position`, so 3.0 sends `position` and content lands in order.
+
+The original text follows unchanged.
+
+---
+
+**Status at the time: proposal, not yet decided.** Survey run 2026-09-05,
+re-running the 2026-08-17 pass in [`../SURFACES.md`](../SURFACES.md). The test
+applied throughout is the one that was asked for: keep a capability here only
+where a native tool cannot do something we actually need.
 
 ## What changed natively in the last three weeks: nothing material
 

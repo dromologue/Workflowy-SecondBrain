@@ -7,6 +7,14 @@ transforms no parameters and adds no logic — so everything in the tool
 reference applies unchanged. (A reference connector implementation exists but
 is not part of this public repo; any MCP-over-HTTP gateway works.)
 
+**A connector is a private, single-user deployment.** It puts an endpoint on the
+public internet that can read and write your whole outline, so it must sit
+behind authentication that admits only you, keep the API key in the hosting
+platform's secret store, and seed its index only from one built with your
+subtree exclusions applied. [`SECURITY.md`](SECURITY.md) sets out the full
+model. Nothing in this repository describes or depends on any particular
+deployment.
+
 One production-confirmed hazard is specific to the claude.ai
 custom-connector surface and is **not fixable server-side**. This page
 documents it and the mitigations built into the tool surface.
@@ -70,7 +78,7 @@ renders at the top; see Known Limitations in `CLAUDE.md`). A connector
 deployment running a build from before that fix returns the raw order instead.
 The result is that `list_children` on the **same parent** comes back in
 **opposite orders** depending on which surface asked, and nothing in either
-response admits it. An operator who lists through one surface and verifies a
+response admits it. Someone who lists through one surface and verifies a
 write through the other sees what looks like the write having gone in
 backwards, and can burn several round-trips chasing an inversion that was never
 there.
@@ -84,11 +92,13 @@ Two rules follow:
    sites rather than grepping for the symbol — one sorted funnel out of two is
    as broken as none when a caller happens to use the other one.
 2. **Ascending `priority` is the ground truth for outline order.** Never infer
-   order from the order a listing arrives in, on any surface. Priority-less
-   nodes land at the head, which is why an ordered insert can read back
-   reversed. When order genuinely matters, assert it with `reorder_nodes` —
-   the only primitive that guarantees a sequence — rather than trusting
-   placement.
+   order from the order a listing arrives in, on any surface. Since 3.0 every
+   create and move sends WorkFlowy's documented `position` field, so content
+   lands in the order written; a build older than 3.0 sent `priority` instead,
+   which WorkFlowy discards, and its inserts read back reversed. A connector on
+   an older build than the local server therefore disagrees on write order as
+   well as read order, which is a further reason to pin both to one build.
+   Read the parent back after any ordered write.
 
 The same class of bug had a purely local variant, fixed 2026-07-28: the
 per-listing sort was invisible in `get_subtree`'s flat `nodes` array, because a
@@ -123,7 +133,7 @@ not to spread traffic across both:
 
 This is an operational deployment policy, not server behaviour — the binary
 cannot know which device called it, so it is enforced by convention and by the
-operator's health monitoring, not by a code path in this repo.
+owner's health monitoring, not by a code path in this repo.
 
 ### The other surfaces, and why they do not reduce what a connector must carry
 
@@ -156,16 +166,17 @@ Two rules follow, and they bind regardless of how good the native tools get.
 2. **Do not reroute a scheduled cloud routine to a native surface.** It will
    fail silently, unattended, and a failure that produces nothing looks exactly
    like a quiet day. Where a cloud run needs a structural decision made
-   reliably, the right answer is a deterministic connector tool that makes it in
-   code rather than a prompt asking a model to make it well. A production
-   example is a daily journal write: date-node resolution, missing-level
-   creation and the indented insert all live in one tool for exactly that
-   reason, after a run of failures in which a model made those decisions itself.
+   reliably, the right answer is a deterministic tool that makes it in code, or
+   a WorkFlowy feature that makes it for you, rather than a prompt asking a
+   model to make it well. Journal writes are the example: passing a calendar
+   target such as `today` as the parent lets WorkFlowy resolve and create the
+   date nodes itself, which no model then has to reason about.
 
 Its absence is routine, not exceptional: the desktop app simply may not be
 running, and a `wf` binary may not be installed. Any skill or scheduled task
 that reaches for a native surface must fall back to this server automatically
 rather than aborting, and report only the specific step that has no substitute
-here (attachments, client navigation, screen capture). Falling the other way —
-from this server outward to a remote connector on a machine that can reach
-local — is not a fallback but an incident; restart the local host instead.
+here (attachments, client navigation, screen capture). Falling the other way,
+from this server outward to a remote connector on a machine that can reach the
+local server, is an incident rather than a fallback; restart the local host
+instead.

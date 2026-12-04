@@ -1,281 +1,176 @@
-# Which surface, and why
+# Which tool Claude uses for what, and what WorkFlowy's API now does
 
-WorkFlowy has been building its own tooling quickly, and several things this
-server was once the only way to do are now native. That is a good outcome and
-this page is the honest accounting of it: what each surface can do as of
-**September 2026**, what is left that only this repository provides, and the one
-routing rule that is not a preference but a constraint.
-
-> **Open proposal (2026-09-05).** A re-survey and a measured proposal on what
-> should remain in this repository now that the native tools carry most daily
-> work lives in
-> [`proposals/2026-09-05-what-stays-local.md`](proposals/2026-09-05-what-stays-local.md).
-> It is not yet decided; this page stays canonical for current routing until it
-> is.
-
-If you read only one paragraph, read this one. **On a laptop, reach for the
-native tools first for reading, searching, and ordinary writing; reach for this
-server for the claim-based method, for anything scheduled, and for anything
-that has to run where WorkFlowy's own tools cannot reach.** The last category
-is not a matter of taste. A cloud sandbox and a phone have no desktop app and
-no shell, and a routine that fires at 04:15 with nobody watching cannot fall
-back to a surface that requires either.
+There are five ways to put a model in front of a WorkFlowy outline. The method
+runs on one of them, this server, and uses two of the others where they do a
+job better. This page says which, records what WorkFlowy's public API has been
+measured to do, and states the one routing rule that is a constraint rather
+than a preference. It is current as of **4 December 2026**.
 
 ## The five surfaces
 
-| Surface | What it is | Reach for it when |
+| Surface | What it is | Role in the method |
 |---|---|---|
-| **WorkFlowy Pro AI** | Chat with your notes, AI Nodes, AI Quick Actions, inside the WorkFlowy client itself. | You want a question answered or a passage rewritten while you are already in the outline, with nothing wired up. |
-| **`wf` CLI** (`workflowy-cli` 3.3.x) | One binary with a local SQLite and full-text cache of the whole tree, plus an MCP server built in (`wf mcp`). Third-party, MIT, endorsed on workflowy.com. | Reading, searching, todos, tags, ordinary writes, nested writes via `doc:edit`, change streams via `watch:start`, webhooks. The best general-purpose index of the five. |
-| **WorkFlowy desktop MCP** | The MCP embedded in the desktop app, driving the already-synced client on a stable localhost port. | Filtered traversal (`tree_seek`), batched nested writes under advisory leases (`tree_patch`), attachments, moving your actual client, screen capture. No REST rate limit at all. |
-| **This server** (`mcp__workflowy__*`, `wflow-do`) | Rust, REST-backed, headless, with a persistent index you can withhold subtrees from. | The claim-based method: mirror discipline and drift auditing, the second-brain review, the `$SECONDBRAIN_DIR` layer, scheduled reindexing, and every failure contract. |
-| **A remote connector** | This same binary behind an HTTP shim, serving claude.ai web and mobile and any cloud sandbox. | Anything that runs somewhere the four surfaces above cannot be installed. Nothing else here substitutes for it. |
+| **This server** (`mcp__workflowy__*`, `wflow-do`) | Rust MCP server and CLI over the REST API, with a search index that can withhold subtrees. | The extension. Every write the method checks, native mirrors and the mirror audit, the review sweep, calendar targets, transactions, the `$SECONDBRAIN_DIR` layer, and anything scheduled. |
+| **`wf` CLI** (`workflowy-cli` 3.3.x, `wf mcp`) | Third-party, MIT, listed by WorkFlowy. Keeps a SQLite and full-text copy of the whole tree on your machine. | Standard. Lookups (full-text search with ancestor paths in under 100 ms, from the local copy, using no API allowance) and ordinary edits. |
+| **WorkFlowy desktop MCP** | Built into the desktop app; drives the app's synced copy on a localhost port. | Standard, optional, while the app is open: attachments, moving your own view, advisory leases when two writers share the tree. Uses no API allowance. Cannot read or write notes. |
+| **WorkFlowy AI** | Chat, AI nodes and AI actions inside the WorkFlowy app. | Outside the method; useful in the app, not reachable by Claude. |
+| **A private remote connector** | This server behind an HTTP transport you host yourself. | The only way in from claude.ai on the web or a phone, or from a scheduled cloud job. Yours alone; see [`SECURITY.md`](SECURITY.md). |
 
-## What went native, and what that costs this repo
+WorkFlowy publishes no remote MCP server of its own. Every official MCP route
+is local to a machine running the desktop app.
 
-Three things changed in 2026 that a reader of an older version of this
-documentation would get wrong.
+## The recommended setup
 
-**The desktop MCP is no longer just attachments and zoom.** It now carries
-`tree_seek`, which traverses from any anchor upward or downward with filters on
-regular expressions, creation and modification windows, completion dates, URLs,
-and child counts, and which can block until a match appears. It carries
-`tree_patch`, which applies a batch of nested inserts, moves, deletes,
-completions and renames in one call, with per-item block formats. Both run
-against the client's already-synced copy, so they cost no REST quota and cannot
-trip the rate limit. It also carries advisory **leases** on individual items,
-which is a genuine concurrency primitive that this server does not have and
-that matters the moment two writers share a tree. If the desktop app is running
-and the work is interactive, that is now the better surface for most reads and
-for many writes, and the older advice to come straight back here after
-attachments is out of date.
+Wire in this server and `wf mcp` side by side. Add the desktop MCP if you keep
+the app open and want attachments. Add a connector only if you need the phone
+or a cloud schedule. The wflow skill then tells Claude which to use for each
+step, by the table below.
 
-**The `wf` CLI has grown past a search tool.** Alongside the cache it now has
-`doc:edit` for nested outline writes in a single call, `tags` and `todos`
-queries, node templates, bulk operations, a `watch` daemon streaming changes as
-NDJSON, webhooks, and an `ai:propose` and `ai:apply` pair that previews an
-LLM-authored diff before it lands. On a 235,000-node workspace the first sync
-took under twenty seconds and searches answer in under 100 ms with the ancestor
-path attached, which this server's index does not store.
+## Standard tools or this server, task by task
 
-**Native live mirrors are half-shipped, and the previous reading of this was
-wrong.** WorkFlowy's real mirror primitive is one node in several places,
-genuinely synchronised rather than copied. On 2026-09-12 the production API
-reference documents `POST /nodes/:id/mirror` with no beta labelling, and a live
-round-trip confirms the write endpoint works **on production**. What does not
-work there is reading the mirror back. See the mirror section below, because
-this is the piece of the method most affected.
+WorkFlowy's standard tools are the `wf` CLI (listed by WorkFlowy) and the MCP built into the desktop app. This server is the extension: it adds what the method needs and WorkFlowy does not offer. Use a standard tool wherever it does the job, and this server where the method depends on something only it does.
 
-**Calendar targets, which nothing in this repository anticipated.** Production
-now serves `GET /api/v1/targets` and accepts a target key wherever a `parent_id`
-is expected: `inbox`, `today`, `tomorrow`, `next_week`, and literal `YYYY`,
-`YYYY-MM` and `YYYY-MM-DD` keys. On a create, WorkFlowy materialises whatever is
-missing. A probe on 2026-09-12 that created one node under `2027-03-09` produced
-the entire chain — `Journal → 2027 → March → <time …>Mar 9, 2027</time>` — all
-three containers stamped with that minute's creation time, under the account's
-own Journal. A read resolves an existing calendar node but creates nothing, and
-404s where the node has not been materialised yet. See the calendar section
-below, because this is the piece of the method's *plumbing* most affected.
-
-The consequence is stated plainly rather than defended. The native tools have
-won the index-and-lookup half outright, and are now competitive on the
-ordinary-write half. If your whole use case is "let Claude look things up in my
-outline and add the odd node", install the CLI, wire in `wf mcp`, and stop
-reading. You do not need this server.
-
-## What is still only here
-
-**The method, and the skill that executes it.** Regions, the claim-or-action
-rule, one claim in one home, the distillation standard, the review sweep. That
-lives in [`METHOD.md`](METHOD.md) and in
-[`templates/skills/wflow/SKILL.md`](../templates/skills/wflow/SKILL.md), and no
-tool ships it because it is not a feature.
-
-**Mirror discipline and drift auditing.** Covered in its own section below.
-
-**The second-brain layer.** `review`, the session-log and draft scan, the
-memory canonicals, everything that reads and writes `$SECONDBRAIN_DIR`. The
-native surfaces have no filesystem and no concept of a private data directory
-sitting alongside the tree.
-
-**Headless and scheduled work.** `wflow-do` has full parity with the MCP tool
-surface, enforced at build time, and talks to the REST API directly rather than
-to a cache something else has to keep fresh. A cron job cannot depend on a
-desktop app being open or on a sync having run.
-
-**A tree you can withhold part of.** This server's on-disk index takes an
-exclusion list. The CLI cache and the desktop MCP hold everything, with no way
-to hold back a private subtree. That matters exactly when the index is
-replicated somewhere, and matters much less when it never leaves the machine.
-
-**Failure contracts.** Typed causes with retry-ability and `retry_after`,
-truncation envelopes that admit what a walk missed, a name-echo guard on
-deletes, an operation log. That is what the tests are for, and it is what makes
-an unattended run diagnosable the next morning.
-
-## Mirrors: the one place the method depends on a beta feature
-
-The claim-based method needs the same claim to appear in more than one region
-without becoming two claims that drift apart. This server implements that as a
-convention: the mirror carries a `mirror_of:` marker in its description, the
-canonical carries `canonical_of:`, and `audit_mirrors` walks the tree and
-reports every mirror whose canonical has vanished, whose claim text has
-diverged, or whose canonical never got its marker.
-
-WorkFlowy's native mirrors do the first part properly and the convention does
-not: a native mirror is one node rendered twice, so it cannot drift at all.
-When they reach production, the honest thing is to move onto them, and this
-repository should follow the method rather than defend its own plumbing.
-
-Four things are worth knowing before that happens, and the first was
-misdescribed here until 2026-09-12.
-
-**The write works on production; the read does not.** `POST /nodes/{id}/mirror`
-against `workflowy.com` returns `{item_id, origin_id}` and creates a real
-mirror. (That the route exists rather than 404ing generically is provable: an
-unrouted path returns WorkFlowy's HTML 404 page, while the mirror route returns
-a JSON envelope and validates the parent separately.) But read the same mirror
-back through the two APIs and they disagree:
-
-| | production | beta |
+| Task | Use | Why |
 |---|---|---|
-| mirror node `name` | `""` | the origin's name |
-| mirror node `data.mirror` | absent | `{origin_id: …}` |
-| origin `data.mirror` | absent | `{mirror_ids: [...]}` |
+| Find a node by text, read a node and its children, list todos or tags | `wf` (standard) | local copy, answers in under 100 ms, costs no API allowance, gives each hit's ancestor path |
+| An ordinary edit: add one item or a todo, rename, complete, move, add to `today` or the inbox | `wf` (standard) | WorkFlowy's own write path and targets; the method adds nothing to it |
+| Attachments, moving your own view, leases when two writers share a node | desktop MCP (standard), while the app is open | the only surface that has them |
+| Write a claim or a source cluster with its `Source:` line; any distillation or synthesis write | this server | reads and writes notes live, lands nested content in order, reports typed errors |
+| Create, remove or audit a mirror | this server (`create_mirror`, `remove_mirror`, `audit_mirrors`) | native mirrors with the `has_mirrors` guard, the convention for region-specific tags, the drift audit |
+| Several writes that must all land or none; any delete | this server (`transaction`; `delete_node` with `expect_name`) | rollback; a name check that refuses to delete the wrong node |
+| A bulk change across many nodes (retag, complete, delete by filter) | this server (`bulk_update`, `bulk_tag`, with `dry_run`) | preview before writing; whole-tag matching |
+| Weekly pass, what was created this week, the review sweep | this server (`created_since`, `daily_review`, `review`) | not offered by WorkFlowy |
+| Read back your own write | this server (`get_node`, `read_batch`) | live; refreshing `wf` costs a whole-tree export |
+| Scheduled or headless jobs | `wflow-do` (this server's CLI) | no MCP host needed; non-zero exit on failure |
+| From a phone, claude.ai on the web, or a cloud schedule | your private connector | the only way in from there |
 
-So the accurate statement is not "mirrors are beta-only". It is that the mirror
-write endpoint is live on production, the linkage that identifies a node as a
-mirror is readable only on beta, and **on a production read a native mirror
-comes back as an empty-named node**. `wf mirror:info` still refuses production
-with `beta_api_required`, but that is `wf`'s own client-side gate rather than
-the API's.
+A search-and-replace across nodes is the two halves of this table: find with `wf`, then edit with `wf` when each edit stands alone, or with `transaction` when they must all land together.
 
-That is what blocks the migration, and it blocks it harder than beta-only did.
-A second brain built on native mirrors would be invisible to every surface that
-reads the production API — this server, `audit_mirrors`, the remote connector,
-and the unattended cloud run. There is a sharper edge too, worth naming because
-a sweep could act on it: on a production read a native mirror is
-indistinguishable from the empty-named mobile-capture artefact that inbox
-triage offers to delete.
+Two cautions apply to `wf`. It answers from a local copy, so after a write made
+elsewhere in the last few minutes pass `--live` for that one query rather than
+trusting the copy. And a refresh (`wf cache:sync`) re-exports the whole tree,
+which WorkFlowy allows about once a minute: never sync in a loop, and never
+sync to check a write you have just made.
 
-**The audit does not become redundant when they ship.** A native mirror cannot
-drift in wording, but the questions `audit_mirrors` actually answers are wider
-than that: is this claim mirrored into a region where it is a substantive
-contribution or one it merely brushes, is the canonical marked, has the
-canonical been deleted from underneath. Those are method questions and they
-survive the mechanism changing.
+## Which model does the work
 
-The convention deliberately allows per-region divergence in one respect. A
-mirror carries the tags appropriate to the region it sits in, which is why the
-drift check strips trailing tags before comparing claim text. A native mirror,
-being literally the same node, cannot do that. That is a real trade and the
-migration will have to answer it rather than assume it away.
+The skill keeps the expensive models for the steps that need them. Mechanical
+work (searching, listing, renaming, search-and-replace, retagging, read-back
+checks) runs on Haiku; routine judgement the user confirms anyway (proposing a
+region for an inbox item, assembling the day's plan) runs on Sonnet; insight
+(distilling a source into claims, synthesis, tracing a line of thinking across
+the outline) runs on Opus, or on Fable when the user asks for it. In Claude
+Code the skill applies this by handing multi-call mechanical work to a Haiku
+worker and, when the session runs on a smaller model, handing the insight step
+to an Opus worker. A single lookup runs inline, since starting a worker costs
+more than it saves. On claude.ai, where there are no workers, the
+conversation's model does everything.
 
-Until then, `create_mirror` and `audit_mirrors` remain the production-safe
-path, and `wf --beta mirror:create` is available if you want to experiment.
+## What WorkFlowy's API does, measured
 
-The condition to watch for is narrow and testable: `data.mirror` appearing on a
-**production** read, and a mirror returning its origin's name rather than an
-empty string. When both hold, the migration is on.
+Each fact below was measured against the production API with scratch nodes that
+were deleted afterwards. The server relies on all of them.
 
-## Calendar targets: the one place the plumbing is simply beaten
+**`position` orders writes; `priority` is ignored** (measured 4 December 2026).
+Three children created with `position` 0, 1, 2 read back A, B, C, and the same
+with `position: "bottom"`. Created with `priority` 0, 1, 2 they read back C, B,
+A, exactly as with no field at all: WorkFlowy places a new node at the head and
+discards `priority`, which its API reference does not document. A move within
+the same parent honours `position` too: moving D to position 1 under A, B, C, D
+gave A, D, B, C. Before 3.0 this server sent `priority`, which is why ordered
+content read back reversed and why the skills told callers to reverse their
+input. Since 3.0 it sends `position`, and that workaround is retired. Reading
+order remains ascending `priority`, which every listing here is sorted by.
 
-A create may name a target key instead of a UUID as its `parent_id` — `inbox`,
-`today`, `tomorrow`, `next_week`, or a literal `2027-03-09`, `2027-03` or
-`2027` — and WorkFlowy will materialise whatever part of its own calendar is
-missing and put the node underneath. Verified on production, 2026-09-12.
+**Native mirrors work on production** (measured 4 December 2026).
+`POST /nodes/{id}/mirror` returns `{item_id, origin_id}`. Reading the mirror,
+by `GET /nodes/{id}` or in its parent's listing, returns the canonical's name
+and `data.mirror.origin_id`; the canonical's own reads carry
+`data.mirror.mirror_ids`. An edit made through the mirror changes the canonical.
+`DELETE /nodes/{id}/mirror` removes the mirror and leaves the canonical. And
+`DELETE /nodes/{id}` on any subtree that contains a node with mirrors fails with
+`400 "Cannot delete a node that has mirrors"`. On 12 September a production read
+returned an empty name and no mirror data, which is why the method kept its
+`mirror_of:` convention; that is no longer true, and native mirrors are the
+default from 3.0.
 
-This matters more than it sounds, because it dissolves a problem this estate
-spent months on. A journal writer used to resolve the year, then the month, then
-the day, creating each missing level itself, and the date node it created was
-its own node carrying `<time>` markup rather than WorkFlowy's. The client keys
-adoption on metadata the REST API cannot set, so that node was never adopted: it
-surfaced beside the native one as a Found Date, and converging the two was a
-manual drag. Under a calendar target the node you are given **is** the native
-one, so the twin cannot arise.
+**Calendar targets resolve and create date nodes** (measured 12 September 2026).
+A create may pass `inbox`, `today`, `tomorrow`, `next_week`, `calendar`, or a
+literal `YYYY`, `YYYY-MM` or `YYYY-MM-DD` as its parent, and WorkFlowy creates
+any missing year, month and day nodes in its own calendar, with the same IDs
+the app derives. A read through a target resolves an existing date node and
+creates nothing. Mirrors are the exception: their parent must be a full ID.
 
-Two asymmetries to hold. A **read** resolves an existing calendar node and
-creates nothing — `GET /nodes/today` returns the real date node, while
-`GET /nodes?parent_id=<date key>` 404s until something has materialised it. And
-**this server cannot reach any of it**: `check_node_id` accepts a UUID or a hex
-short hash and rejects everything else, so a target key is refused at the
-handler boundary before a request is built. `wf` can address them (`@inbox`,
-`@today`); the desktop MCP, which works in 12-character handles, cannot. Adding
-target support here is the clearest single improvement available to this
-repository, and `docs/proposals/` is where that argument belongs.
+**Completion has its own endpoints** (measured 14 September 2026). `POST
+/nodes/{id}/complete` and `/uncomplete` set completion; a `completed` field sent
+to the generic update endpoint is accepted and ignored. The server reads the
+node back to confirm the change took.
 
-## The routing rule that is not a preference
+**Names are parsed as markdown on every write.** Bold, italic and links become
+HTML; a `# `, `## `, `- [ ] ` or `> ` prefix sets the node's layout and is
+removed; `[YYYY-MM-DD]` becomes a date. Single `*`, `_`, `#tags` and `@mentions`
+are left alone. The server renders stored HTML back to plain text on read.
 
-All five surfaces reach one WorkFlowy account and therefore share **one API
-rate limit**, with one exception: the desktop MCP reads and writes the synced
-client rather than the public API, so it does not draw on that budget at all.
-Everything else does, and every additional live client divides a single
-allowance.
+**Rate limits.** Every surface except the desktop MCP shares one API allowance
+per account. Responses carry `X-RateLimit-Limit`, `-Remaining`, `-Used`,
+`-Reset` and `-Resource` headers, and the whole-tree export is limited to about
+one request a minute. The server backs off on a 429 and reports `rate_limited`
+with the seconds to wait.
 
-On a machine that can reach the native tools:
+**Known upstream defect** (reported by WorkFlowy users, 12 November 2026, still
+open on 3 December): the REST API returns 404 "Parent item not found" for reads
+and writes inside a node shared into your account from another account. Every
+REST surface is affected, this server and `wf` included. Keep second-brain
+material in nodes you own.
 
-Prefer the `wf` CLI or the desktop MCP for reads, searches, and ordinary
-writes. Prefer the desktop MCP specifically when the app is running and the
-work is interactive, because it costs no quota. Come to this server for the
-method work, for anything touching `$SECONDBRAIN_DIR`, and for anything
-scheduled.
+## Mirrors in the method
 
-Treat the desktop MCP's absence as routine rather than exceptional. It exists
-only while the app is running, so a missing namespace or a connection refused
-on its port is expected. Fall back to this server automatically, note the
-fallback in one line, and carry on. Only attachments, client navigation and
-screen capture have no substitute here, and only those steps should ever come
-back as genuinely blocked.
+A mirror lets one claim appear in several regions while living in one. A native
+mirror is the same node shown twice, so it cannot drift, an edit anywhere is an
+edit to the canonical, and WorkFlowy will not let the canonical be deleted from
+under it. Those three properties were exactly what the `mirror_of:` convention
+approximated with markers and an audit, which is why `create_mirror` makes a
+native mirror by default from 3.0.
 
-**Never route laptop traffic through a remote connector.** It shares the same
-account and the same rate limit, so traffic that could have gone locally burns
-quota that the surfaces with no alternative depend on. A fall-through from
-local to connector is an incident signal: restart the local host instead.
+One property of the convention has no native equivalent. A convention mirror is
+a separate node, so it can carry the tags of the region it sits in while its
+canonical carries another region's. A native mirror carries the canonical's tags
+everywhere it appears. If your regions depend on region-specific tags on
+mirrored claims, create those mirrors with `native: false`; the audit handles
+both kinds.
 
-## The constraint: what runs where nothing native can
+`audit_mirrors` still earns its place. It counts native mirrors and reports the
+convention mirrors whose wording has drifted, whose canonical has gone or whose
+canonical lacks its marker. The question it leaves to you is the one the method
+cares about most: whether a mirrored claim is a real contribution to the region
+it appears in, or a passing mention that should not have been mirrored.
 
-This is the part that is not negotiable, and it is the reason the connector's
-tool surface must stay complete even as native tools absorb more of the daily
-work.
+## The routing rule that is a constraint
 
-A scheduled cloud routine runs in a sandbox with no WorkFlowy desktop app, no
-`wf` binary, no local MCP server and no access to the machine any of those live
-on. A phone has none of them either. For both, an MCP-over-HTTP connector is
-the only road in, and it must carry every tool the work needs, including the
-deterministic ones a model must not be trusted to improvise.
+All surfaces except the desktop MCP draw on one API allowance, so every extra
+live client divides it. On a machine that can run this server, never route its
+traffic through a remote connector: that spends the allowance the phone and any
+cloud schedule depend on, and a fall-through from local to connector is a sign
+the local server needs restarting.
 
-The concrete case in production is a daily journal write. Date-node resolution,
-missing-level creation, and the indented insert all live in the connector as a
-single `journal_insert_today` tool precisely so that no cloud model ever makes
-a structural decision about a date node. That was not a design preference; it
-followed a run of failures in which one did.
+A cloud schedule and a phone have no desktop app, no `wf` binary and no
+filesystem. For them a connector is the only way in, so its tool set must stay
+complete however good the local tools become, and a scheduled job must never be
+moved onto a local-only tool. It would fail unattended, and a run that produces
+nothing looks the same as a quiet day.
 
-Two rules follow, and they bind regardless of how good the native tools get.
+## Measuring which surface carries the work
 
-**Do not narrow the connector's tool surface on the grounds that a native tool
-now does the same job.** The native tool is not reachable from where the
-connector runs. Retiring a connector tool because a laptop has a better option
-removes the only implementation available to the surface that has no laptop.
+Set `WORKFLOWY_USAGE_LOG_DIR` and every MCP call and every `wflow-do` invocation
+appends one JSON line recording the time, the surface, the tool, the outcome,
+the duration and, on failure, the cause. Counting those lines is the only
+reliable way to know which surface your work actually runs on, and the only way
+this page stays accurate as the native tools change.
 
-**Do not reroute a scheduled cloud routine to a native surface.** It will fail
-silently, at 04:15, with nobody watching, and the failure will look exactly
-like a quiet day.
+## Where the detail lives
 
-## Where the engineering detail lives
-
-This page is about choosing a surface. What this server's own tools do, the
-environment variables, the `wflow-do` CLI and the reliability contracts are in
-[`SERVER.md`](SERVER.md), kept separate so that
-[`../README.md`](../README.md) and [`METHOD.md`](METHOD.md) can stay about the
-method rather than the machinery.
-
-## Measuring it rather than guessing
-
-Because the surfaces share one budget and it is easy to lose track of which one
-answered a call, this server ships an optional per-call usage log. Set
-`WORKFLOWY_USAGE_LOG_DIR` and every MCP call and every `wflow-do` invocation
-appends one JSON line recording the timestamp, the surface, the tool, whether
-it succeeded, how long it took, and the proximate cause on failure. The
-question of which surface actually carries your work is then answered by
-counting rather than by preference, which is the only way this page stays
-honest as the native tools keep improving.
+[`SERVER.md`](SERVER.md) is the tool reference, the environment variables, the
+`wflow-do` CLI and the reliability contracts. [`REMOTE-CONNECTOR.md`](REMOTE-CONNECTOR.md)
+covers the transport. The history of how these conclusions were reached,
+including the 2026-09-05 proposal on what stays in this repository, is in
+[`proposals/`](proposals/).

@@ -58,9 +58,9 @@ Say the thing in real words. Naming a node "MOC" or tagging it with the vocabula
 
 A claim usually bears on more than one region, and a claim that bears on a conceptual region and a theme at once is the normal case rather than the exception. The obvious move is to write it in both. It is the wrong one, because two copies drift and neither is authoritative once they do.
 
-The method holds a claim in exactly one canonical region and represents it elsewhere as a mirror: a node carrying the same name and a marker naming its canonical. Edits go to the canonical first, then to the mirrors verbatim. An audit can then walk the tree and report every mirror whose name has diverged from its canonical, and every mirror whose canonical no longer exists.
+The method holds a claim in exactly one canonical region and shows it elsewhere as a mirror. In WorkFlowy a native mirror is the same node appearing in a second place: an edit anywhere is an edit to the canonical, the two cannot drift apart, and WorkFlowy will not delete a canonical while its mirrors exist. Every read through the API says which node is a mirror and of what, so a tool can see the structure without any marker of its own.
 
-WorkFlowy has native mirrors, and where they are available they are the better mechanism. The convention here exists because the public API does not expose them, and it carries a benefit the native feature does not: a marker in a description is machine-readable by anything that can read the tree, so drift becomes checkable rather than merely visible. Either way the rule is the same, and it is a rule about thinking rather than about software. One claim has one home; every other appearance points at it.
+Before native mirrors could be read back through the API, this method used a convention instead: a separate node carrying the claim's text and a `mirror_of:` marker naming its canonical, kept honest by an audit that reported every mirror whose wording had drifted or whose canonical had gone. The convention survives for one case. Because a convention mirror is a separate node, it can carry the tags of the region it sits in, where a native mirror carries its canonical's tags everywhere. Use native mirrors unless your regions depend on that. Either way the rule is the same, and it is a rule about thinking rather than about software. One claim has one home; every other appearance points at it.
 
 Two habits protect this in practice. Before writing anything, draft the routing first: candidate claims, destination regions, mirrors, sources integrated. Confirm that, then write. And check for novelty before adding: search the destination for the concept, and if something already covers the ground, mirror or link to it rather than adding a near-duplicate. Both passes are cheap. Skipping them is how a second brain fills up with three slightly different statements of the same idea, none of them canonical.
 
@@ -103,7 +103,7 @@ Nothing in that tree is a heading. Read any line alone and it asserts something.
 
 **The weekly pass.** One session a week does the work that makes the daily loop worth running: read what came in, turn it into claims and actions, route them, mirror what belongs in several regions, tidy anything orphaned, and write a log. An hour on a Saturday is enough. This cadence matters more than any individual session, because a second brain is a compounding asset and compounding needs regularity more than it needs intensity.
 
-**Auditing drift.** Ask for a mirror audit and you get every mirror whose name no longer matches its canonical, and every mirror whose canonical has been deleted. Both accumulate quietly, and neither is visible by reading the tree. Run it monthly.
+**Auditing mirrors.** Ask for a mirror audit and you get a count of native mirrors and, for any made by the older convention, every one whose wording no longer matches its canonical or whose canonical has been deleted. Native mirrors cannot drift, so the audit's lasting value is the question it puts back to you: is each mirrored claim a real contribution to the region it appears in, or a passing mention that should not have been mirrored? Run it monthly.
 
 ## Rules earned in operation
 
@@ -133,7 +133,7 @@ These rules are not deductions from the method. They are what the change record 
 
 Read in order, the method needs very little from a tool. It needs to read and write an outline reliably, to resolve a reference to a node without ambiguity, to make a batch of related writes without leaving half of them applied, and to tell you plainly when it could not do what you asked.
 
-That is roughly what this repository provides, along with the mirror-drift audit, an index that answers questions about a large tree without walking it, and a skill file that carries the method itself as instructions a model follows. The [wflow skill](../templates/skills/wflow/SKILL.md) is the method in executable form; the server is what it stands on.
+That is what this repository provides: an MCP server that lets Claude read and write the outline reliably, the mirror audit, the review sweep, an index that answers questions about a large tree without walking it, and a skill file that carries the method as instructions Claude follows. The [wflow skill](../templates/skills/wflow/SKILL.md) is the method in executable form; the server is what it stands on. Where WorkFlowy's own API does part of the job, the server uses it rather than working around it: native mirrors, calendar targets for journal entries, and its documented ordering for writes.
 
 ## What the native tools have already taken, and what they have not
 
@@ -141,13 +141,13 @@ That prediction has started to come true, sooner than expected, and the honest t
 
 Retrieval has gone. WorkFlowy Pro answers questions against your notes inside the client. Its CLI holds the whole tree in a local full-text index and answers in under a tenth of a second with each hit's ancestor path attached, which is better than anything here. Its desktop integration traverses the synced tree with filters on patterns and dates, and applies batches of nested writes under advisory locks, without touching the API quota at all. If your interest in a second brain is being able to find things in it, that problem is solved and none of it needs this repository. The routing consequences are set out in [`SURFACES.md`](SURFACES.md).
 
-Live mirrors have arrived too, on the beta API: one node genuinely appearing in several places rather than copied into them, which is what the `mirror_of:` convention here approximates. When they reach production the right move is to migrate onto them.
+Live mirrors have arrived too. Since late 2026 the production API creates them and reports them on every read, so a claim can genuinely appear in several regions rather than be copied into them, and this repository now makes native mirrors by default.
 
 What has not gone is the part that was never a retrieval problem. No tool decides what your regions are. No tool refuses a container in place of a claim, because refusing things is the opposite of what a capture feature is built to do. No tool tells you that a claim you filed under two regions is a substantive contribution to one and a passing mention in the other, which is the judgement that keeps mirroring from reproducing the duplication it exists to prevent. And no tool notices that a cluster you wrote eighteen months ago now contradicts what you think, because it has no view on what you think.
 
 Those are the questions the method is made of, and they are questions about writing rather than about search. A model that can find any sentence in your outline in fifty milliseconds is not much use if the sentences are headlines. The better the retrieval gets, in fact, the more the quality of what you wrote down becomes the only variable left.
 
-So the position this repository takes is narrower than it used to be, and deliberately so. Use the native tools for reading and searching and ordinary writing, because they are better at it. Keep this one for the discipline: the claim standard, the canonical-and-mirror rule with an audit behind it, the review that asks whether the tree still meets its own standard, and the surfaces that a phone or an unattended cloud run can reach when nothing native can be installed there.
+So the position this repository takes is specific. Claude runs the method through this server, which carries the claim standard, the canonical-and-mirror rule with an audit behind it, the review that asks whether the tree still meets its own standard, and a connector a phone or an unattended cloud run can reach where nothing native can be installed. It uses WorkFlowy's standard tools wherever they do the job (the `wf` CLI for lookups and ordinary edits, the desktop app's MCP for attachments) and this server only where the method needs something they do not offer; [`SURFACES.md`](SURFACES.md) sets out which, task by task.
 
 ## Adopting it
 
