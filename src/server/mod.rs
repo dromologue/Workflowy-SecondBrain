@@ -5556,47 +5556,54 @@ impl ServerHandler for WorkflowyMcpServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "I manage Workflowy content. Node IDs accept either full UUIDs or 12-char short hashes (the trailing 12 hex of a UUID, as used in Workflowy URLs).
+            "I manage Workflowy content. Node IDs accept either full UUIDs or 12-char short hashes (the trailing 12 hex of a UUID, as used in Workflowy URLs). Where a PARENT is expected (create_node, batch_create_nodes, insert_content, smart_insert target_id, move_node new_parent_id, transaction parents, duplicate_node / create_from_template target_parent_id) and on the read-only get_node and list_children, a Workflowy target key also works: inbox, today, tomorrow, next_week, calendar, a date (YYYY, YYYY-MM, YYYY-MM-DD) or a custom key from list_targets. Target keys are refused wherever the id names the node an operation deletes, edits, completes, moves or un-mirrors. Placement is `position`: \"top\", \"bottom\" or a 0-based index, which the API honours (`priority` is a deprecated alias; the API discards it). Timestamps are unix SECONDS.
 
 Search & Navigation:
 - search_nodes: Search by text query (use parent_id + max_depth to scope on large trees)
 - find_node: Find by name (exact/contains/starts_with). Requires parent_id or allow_root_scan=true; set use_index=true for the cached fast path.
 - get_node: Fetch a node plus a depth-1 listing of its direct children
-- list_children: List children of a node
+- list_children: List children of a node, in outline order
 - get_subtree: Full tree under a node (bounded by timeout + node cap; see truncation_reason and truncated_at_path)
+- read_batch: Several get_node / list_children / get_subtree reads in one call
 - tag_search: Search by tag (#tag or @person)
 - find_backlinks: Find nodes linking to a given node
 - find_by_tag_and_path: Tag intersected with a hierarchical path prefix
 - path_of: Canonical root→node path (segments + display string)
+- resolve_link: Turn a Workflowy URL or short hash into its node
+- list_targets: The target keys this account accepts, with the node each names
 
 Content creation & editing:
-- create_node: Create a new node
+- create_node: Create a new node (`position`, `layout_mode`)
 - batch_create_nodes: Pipelined batch creator with per-op status (not transactional)
-- transaction: Sequential create/edit/delete/move with best-effort rollback
-- edit_node: Edit name and/or description (at least one required; combined updates split into two POSTs to dodge upstream field-loss bug)
-- delete_node: Delete a node
-- move_node: Move with retry-on-stale-parent (refreshes parent listing on 4xx then retries once)
-- insert_content: Insert hierarchical content from indented text
-- smart_insert: Search + insert in one call
-- bulk_update: Apply operations to filtered nodes (with dry_run)
+- transaction: Sequential create/edit/delete/move with best-effort rollback; a rollback reports proximate_cause
+- edit_node: Edit name, description and/or layout_mode (at least one; each in its own POST)
+- delete_node: Delete a node. A node that is (or has beneath it) the origin of native mirrors cannot be deleted: the error is has_mirrors; remove_mirror its mirrors first
+- move_node: Move to a parent at a `position`; within the same parent this is a single-node reorder
+- reorder_nodes: Put a list of siblings in a given order
+- insert_content: Insert hierarchical content from indented text, in input order (default at the bottom)
+- smart_insert: Search + insert in one call, or insert under target_id
+- bulk_update: Apply operations to filtered nodes (with dry_run); failures listed with their cause
 - bulk_tag: Apply one tag to many node IDs in parallel
 - duplicate_node: Deep-copy a node subtree
 - create_from_template: Copy template with {{variable}} substitution
 - export_subtree: Export as OPML | Markdown | JSON
-- create_mirror: Create a convention-based mirror (duplicate node + `mirror_of:` note; does not live-sync — Workflowy's REST API exposes no native mirror primitive). Supports `dry_run=true` for a no-write preview.
+- create_mirror: Native Workflowy mirror by default (one node shown in two places; edits through either change both). Needs a real parent and position top or bottom. native=false makes the convention copy with a `mirror_of:` note. Supports dry_run=true.
+- remove_mirror: Remove a native mirror; its origin survives
 
 Mirror discipline:
-- audit_mirrors: Walk a subtree and report BROKEN / DRIFTED / ORPHAN / LONELY mirror_of:/canonical_of: findings
+- audit_mirrors: Walk a subtree and report BROKEN / DRIFTED / ORPHAN / LONELY mirror_of:/canonical_of: findings. Native mirrors and origins are counted, never classified.
 
 Todos & scheduling:
 - daily_review: Overdue + upcoming + recent + pending in one call
 - list_todos / list_overdue / list_upcoming
-- complete_node: Toggle a node's native Workflowy completion state. Default `completed: true`; pass `false` to uncomplete. Replaces the legacy `#done` tag workaround.
-- get_recent_changes: Nodes modified in the last N days
+- complete_node: Toggle a node's native Workflowy completion state, verified by read-back. Default `completed: true`; pass `false` to uncomplete.
+- get_recent_changes: Nodes MODIFIED in the last N days (cannot tell an edit from an addition)
+- created_since: Nodes CREATED in a window, grouped under named roots, from one bulk export. Throttled upstream to about one call a minute: call once per session, never in a loop.
 - since: Cheap incremental check — has this node changed since a timestamp?
 
 Project & summary:
 - get_project_summary: Stats, tag counts, assignees
+- review: Revisit-due, multi-pillar, stale and source-reuse buckets for a second-brain root
 
 Diagnostics & ops:
 - workflowy_status: Extended liveness — in_flight_walks, last_request_ms, tree_size_estimate, upstream rate-limit headers (preferred over health_check when deciding to launch a heavy query)

@@ -8,35 +8,41 @@
 > Concept mapping, graph analysis, and Dropbox integration have been removed from scope.
 > See `tasks.md` for remaining roadmap.
 
-## Implemented Tools (Rust v2 — 38 total)
+## Implemented Tools (3.0 — 45 total)
 
 | Category | Tool | Status |
 |----------|------|--------|
 | Search & Navigation | search_nodes | Implemented |
 | Search & Navigation | find_node | Implemented |
-| Search & Navigation | get_node | Implemented (returns parent + depth-1 children) |
-| Search & Navigation | list_children | Implemented |
+| Search & Navigation | get_node | Implemented (returns parent + depth-1 children; accepts a target key) |
+| Search & Navigation | list_children | Implemented (outline order; accepts a target key) |
 | Search & Navigation | tag_search | Implemented |
 | Search & Navigation | get_subtree | Implemented |
 | Search & Navigation | find_backlinks | Implemented |
-| Content Creation | create_node | Implemented |
-| Content Creation | insert_content | Implemented (hierarchical) |
-| Content Creation | smart_insert | Implemented |
-| Content Creation | convert_markdown | Implemented |
-| Content Modification | edit_node | Implemented |
-| Content Modification | move_node | Implemented |
-| Content Modification | delete_node | Implemented |
+| Search & Navigation | read_batch | Implemented |
+| Search & Navigation | node_at_path | Implemented |
+| Search & Navigation | resolve_link | Implemented |
+| Search & Navigation | list_targets | Implemented (3.0: `GET /targets`, system and shortcut keys) |
+| Content Creation | create_node | Implemented (`position`, `layout_mode`; parent may be a target key) |
+| Content Creation | insert_content | Implemented (hierarchical, input order, `position` for the group) |
+| Content Creation | smart_insert | Implemented (search or `target_id`) |
+| Content Modification | edit_node | Implemented (name, description, `layout_mode`, one POST each) |
+| Content Modification | move_node | Implemented (`position`, honoured within the same parent) |
+| Content Modification | reorder_nodes | Implemented (each node to the top, in reverse) |
+| Content Modification | delete_node | Implemented (`has_mirrors` refusal classified) |
+| Content Modification | complete_node | Implemented (dedicated endpoint, read-back verified) |
 | Content Modification | duplicate_node | Implemented |
 | Content Modification | create_from_template | Implemented |
-| Content Modification | bulk_update | Implemented |
+| Content Modification | bulk_update | Implemented (`failures` listed with cause) |
 | Content Modification | batch_create_nodes | Implemented (pipelined; per-op status) |
-| Content Modification | transaction | Implemented (sequential with best-effort rollback) |
+| Content Modification | transaction | Implemented (sequential with best-effort rollback; rollback reports `proximate_cause`) |
 | Todo Management | list_todos | Implemented |
 | Due Dates | list_upcoming | Implemented |
 | Due Dates | list_overdue | Implemented |
 | Due Dates | daily_review | Implemented |
 | Project Management | get_project_summary | Implemented |
-| Project Management | get_recent_changes | Implemented |
+| Project Management | get_recent_changes | Implemented (keys on `modifiedAt`) |
+| Project Management | created_since | Implemented (3.0: one `nodes-export`, keys on `createdAt`, grouped by root) |
 | Diagnostics & Ops | health_check | Implemented |
 | Diagnostics & Ops | workflowy_status | Implemented (extended liveness + workload + rate-limit visibility) |
 | Diagnostics & Ops | cancel_all | Implemented |
@@ -44,12 +50,31 @@
 | Diagnostics & Ops | get_recent_tool_calls | Implemented (in-memory ring buffer, default 1024 entries) |
 | API Expansion | path_of | Implemented (chain get_node from leaf to root) |
 | API Expansion | bulk_tag | Implemented (tag many nodes by ID, parallel) |
-| API Expansion | since | Implemented (single get_node + timestamp comparison) |
+| API Expansion | since | Implemented (single get_node + timestamp comparison, seconds) |
 | API Expansion | find_by_tag_and_path | Implemented (tag ∩ hierarchical path filter) |
 | API Expansion | export_subtree | Implemented (OPML / Markdown / JSON) |
-| API Expansion | create_mirror | Implemented (convention-based, replacing the original stub — see "create_mirror" below) |
-| Graph Hygiene | audit_mirrors | Implemented (T-164) — walks subtree, reports BROKEN / DRIFTED / ORPHAN / LONELY against the canonical_of:/mirror_of: convention |
+| Mirrors | create_mirror | Implemented (3.0: native by default; `native=false` for the convention — see "create_mirror" below) |
+| Mirrors | remove_mirror | Implemented (3.0: `DELETE /nodes/{id}/mirror`, origin untouched) |
+| Graph Hygiene | audit_mirrors | Implemented (T-164) — walks subtree, reports BROKEN / DRIFTED / ORPHAN / LONELY against the canonical_of:/mirror_of: convention; counts native mirrors and origins without classifying them |
 | Graph Hygiene | review | Implemented (T-164) — four buckets: revisit-due, multi-pillar (≥3 signal), stale cross-pillar (>days_stale), source-MOC re-cited |
+
+`convert_markdown` was retired in 3.0: the API parses markdown in `name` on
+every write (bold, italic and links to HTML; `# `, `- [ ] `, `> ` prefixes to
+`layoutMode`), so the tool converted what the wire already converts, and it
+had no recorded calls.
+
+### Target keys and placement (3.0)
+
+Measured on production 2026-12-04. A target key (`inbox`, `today`,
+`tomorrow`, `next_week`, `calendar`, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or a
+custom shortcut key from `list_targets`) is accepted where a parent is
+expected and on the read-only `get_node`/`list_children`, and refused by
+name wherever the id names the node an operation deletes, edits,
+completes, moves or un-mirrors (`destructive_targets_never_accept_target_keys`).
+Placement is `position` (`top`, `bottom`, a 0-based index), which the API
+honours on create and move, within the same parent too; `priority` is a
+deprecated alias, because the API discards it. Every API timestamp is unix
+seconds.
 
 ### audit_mirrors and review (T-164)
 
@@ -59,7 +84,10 @@ Heuristics are extracted into `crate::audit` (a pure-data module — no
 I/O, no client) so both transports share one implementation.
 
 **audit_mirrors** walks `root_id` (default Distillations) and reports
-findings in four classes against the wflow Mirror Discipline convention:
+findings in four classes against the wflow Mirror Discipline convention.
+Native mirrors and their origins are counted (`native_mirrors`,
+`native_origins`) and never classified, since none of the four can be true
+of one node shown twice:
 
 - **BROKEN**: `mirror_of:<uuid>` does not resolve in scope.
 - **DRIFTED**: mirror name no longer substring-matches the canonical's name.
@@ -86,26 +114,33 @@ plus the typed payload (`findings` array or `buckets` object). The
 audit/review surfaces are read-only and idempotent — safe to schedule
 weekly.
 
-### create_mirror (convention-based, not native)
+### create_mirror (native by default since 3.0)
 
-True native mirrors — a live-synced clone where an edit to one side
-propagates to the other — require upstream Workflowy API support that
-does not exist as of 2026-07. `create_mirror` was a stub returning an
-explanatory error through T-157 (2026-04); the 2026-05-04
-failure-report follow-up replaced the stub with a real
-convention-based implementation and it has shipped ever since. Calling
-it duplicates the canonical's name into a new node under
-`target_parent_id` and writes `mirror_of: <canonical_uuid>` to the new
-node's description; an optional `pillar` argument additionally writes
-`canonical_of: <pillar>` onto the canonical, if it doesn't already
-carry a marker. **The two nodes are not kept in sync** — editing the
-canonical afterwards does not update the mirror, and vice versa; the
-link is structural and human-curated. `audit_mirrors` is the
-consistency check for the convention (BROKEN / DRIFTED / ORPHAN /
-LONELY findings). `dry_run=true` previews the write without executing
-it. See the `create_mirror_via_convention` workflow contracts
-(C-wf-001, C-wf-013, C-wf-015 through C-wf-017) and C-server-010 for
-the pinned behaviour.
+Native mirrors reached production; measured 2026-12-04.
+`POST /nodes/{id}/mirror {parent_id, position}` returns
+`{item_id, origin_id}`, a read of the mirror returns the origin's name with
+`data.mirror.origin_id`, the origin carries `data.mirror.mirror_ids`, an edit
+through a mirror changes the origin, and `DELETE /nodes/{id}/mirror` removes
+the mirror and leaves the origin. `create_mirror` therefore makes a native
+mirror by default (`mode: "native"`, returning `mirror_id` and `origin_id`).
+The endpoint takes a full node id as parent and a `top` or `bottom` position,
+so a root or target-key parent, an index position and a `pillar` are refused
+before any request (`validate_native_mirror`). `remove_mirror` removes one.
+The API refuses to delete a node that has mirrors; that error classifies as
+`has_mirrors` with the recovery named.
+
+`native=false` keeps the convention the tool shipped from 2026-05-04 to 3.0:
+it duplicates the canonical's name into a new node under `target_parent_id`
+and writes `mirror_of: <canonical_uuid>` to the new node's description, and an
+optional `pillar` writes `canonical_of: <pillar>` onto the canonical if it
+carries no marker. **Those two nodes are not kept in sync**; `audit_mirrors`
+is the consistency check for the convention (BROKEN / DRIFTED / ORPHAN /
+LONELY). The convention remains the way to give one claim different tags in
+different pillars, which a native mirror, being one node, cannot.
+`dry_run=true` previews either mode without writing. See the
+`create_mirror_via_convention` workflow contracts (C-wf-001, C-wf-013,
+C-wf-015 through C-wf-017) and C-server-010 for the convention's pinned
+behaviour.
 
 ---
 
@@ -1008,7 +1043,7 @@ Fast node lookup by name that returns the node ID ready for use with other tools
 | Feature | Description |
 |---------|-------------|
 | **insert_content** | THE PRIMARY TOOL for all node insertion - single, bulk, todos, any size |
-| **convert_markdown_to_workflowy** | REQUIRED for markdown - converts to Workflowy format |
+| ~~convert_markdown_to_workflowy~~ | Retired in 3.0: the API parses markdown in `name` on every write |
 | Smart insert | Search-and-insert workflow with selection |
 | Parallel processing | Auto-optimizes for any workload size (1 to 1000+ nodes) |
 | Order preservation | Content appears in same order as provided |
@@ -1023,13 +1058,14 @@ Fast node lookup by name that returns the node ID ready for use with other tools
 - **Todos**: Use `[ ]` for pending, `[x]` for completed
 - **Any workload size**: Auto-parallelizes for large content (≥20 nodes)
 
-**Workflow for markdown content**:
-1. Convert markdown → `convert_markdown_to_workflowy`
-2. Insert result → `insert_content`
+**Workflow for markdown content**: write it as 2-space-indented lines and
+call `insert_content`; the API parses inline markdown and line prefixes on
+write.
 
-**Position behavior**:
-- `top` (default): First node placed at top, subsequent nodes follow in order
-- `bottom`: Content appended after existing children, order preserved
+**Position behavior** (3.0: the API honours `position`):
+- `bottom` (default): the content follows the existing children, in input order
+- `top`: the content leads the existing children, in input order
+- a 0-based index: the first line takes that index and the rest follow it
 
 **Staging node pattern**:
 
@@ -1092,7 +1128,7 @@ Project Plan
     [x] Review with team
 ```
 
-**For markdown content**: Use `convert_markdown_to_workflowy` first to convert markdown to indented format, then pass the result to `insert_content`.
+**For markdown content**: pass it to `insert_content` as 2-space-indented lines; the API parses inline markdown (bold, italic, links) and `# `, `- [ ] `, `> ` prefixes in each line's name on write. (`convert_markdown` was retired in 3.0.)
 
 **Behavior**: Automatically uses parallel insertion for workloads ≥20 nodes, single-agent for smaller content.
 
@@ -1111,7 +1147,7 @@ Search for a target node by name and insert content. Combines find + insert in o
 | `position` | "top" \| "bottom" | no | Position relative to siblings (default: top) |
 | `selection` | number | no | If multiple matches, the 1-based index to select |
 
-**Content must be in 2-space indented format**. For markdown, use `convert_markdown_to_workflowy` first.
+**Content must be in 2-space indented format**. Inline markdown in a line is parsed by the API on write.
 
 **Behavior**:
 1. Searches for nodes matching `search_query`
@@ -1121,66 +1157,14 @@ Search for a target node by name and insert content. Combines find + insert in o
 
 ---
 
-#### convert_markdown_to_workflowy Tool
+#### convert_markdown_to_workflowy Tool (retired in 3.0)
 
-**REQUIRED** for any markdown content. Converts markdown documents to Workflowy's 2-space indented format. This is the ONLY way to format markdown for Workflowy.
-
-**Parameters**:
-
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `markdown` | string | yes | The markdown content to convert |
-| `options` | object | no | Conversion settings (see below) |
-| `analyze_only` | boolean | no | If true, return stats only without converting |
-
-**Options**:
-
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `preserveInlineFormatting` | boolean | true | Keep **bold**, *italic*, `code`, links |
-| `convertTables` | boolean | true | Convert tables to hierarchical lists |
-| `includeHorizontalRules` | boolean | true | Include --- as separator nodes |
-| `maxDepth` | number | 10 | Maximum nesting depth |
-| `preserveTaskLists` | boolean | true | Keep [x] and [ ] checkbox markers |
-
-**Supported markdown elements**:
-- Headers (H1-H6, ATX `#` and setext `===`/`---` styles)
-- Nested lists (ordered and unordered)
-- Task lists with checkboxes (`[ ]` and `[x]`)
-- Fenced code blocks with language labels
-- Tables (converted to hierarchical structure)
-- Blockquotes (single and nested)
-- Inline formatting (bold, italic, links)
-
-**Response**:
-```json
-{
-  "success": true,
-  "content": "Converted content...",
-  "node_count": 42,
-  "stats": {
-    "headers": 5,
-    "list_items": 20,
-    "code_blocks": 2,
-    "tables": 1,
-    "blockquotes": 3,
-    "task_items": 8,
-    "paragraphs": 15
-  },
-  "warnings": [],
-  "usage_hint": "Ready to use with insert_content"
-}
-```
-
-**Workflow**:
-```
-1. User provides markdown document
-2. Call convert_markdown_to_workflowy with markdown
-3. Take the "content" from response
-4. Call insert_content with that content
-```
-
-**Use case**: Converting README files, documentation, meeting notes, or any markdown content for insertion into Workflowy.
+Retired. The API parses markdown in a node's `name` on every write (bold,
+italic and links to HTML; `# `, `## `, `### `, `- [ ] `, `> ` and ```` ``` ````
+prefixes to `layoutMode`), so a separate conversion step converted what the
+wire already converts, and the tool had no recorded calls. Write markdown as
+2-space-indented lines and pass them to `insert_content`, or set a node's
+type directly with `layout_mode` on `create_node` and `edit_node`.
 
 ---
 
@@ -1574,18 +1558,15 @@ happens automatically for workloads ≥20 nodes.
 ```
 User: "Import this markdown README into my Documentation node"
 
-1. Claude calls convert_markdown_to_workflowy with the markdown content
-   → Converts headers, lists, code blocks, tables to indented format
-   → Returns converted content and stats
+1. Claude rewrites the document as 2-space-indented lines, one node per
+   line (headings become parents, list items children)
 
-2. Claude calls insert_content with the converted content
-   → System auto-optimizes based on node count
-   → Content inserted with hierarchy preserved
+2. Claude calls insert_content with those lines
+   → The API parses inline markdown and heading / todo / quote prefixes
+     in each line's name as it writes
+   → Lines land in input order, at the bottom of Documentation by default
 
-3. Confirmation with stats:
-   - 47 nodes created
-   - 5 headers, 20 list items, 2 code blocks converted
-   - Duration: 2.3 seconds
+3. Confirmation: created_count and last_inserted_id
 ```
 
 ## Constraints

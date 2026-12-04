@@ -207,7 +207,7 @@ Cache aggressively but transparently. Expose configuration for rate-limit behavi
 - Support authentication methods other than API key for the Workflowy upstream.
 - Implement real-time sync or webhooks.
 - Build a web UI or standalone application.
-- Support Workflowy features not exposed via the public API. The **beta** public API (`beta.workflowy.com/api/v1`) is in scope, but a beta-only feature (e.g. native mirrors, 2026-07-22) must be gated as an explicit, experimental, CLI-only opt-in with the beta-only caveat documented — never wired into a production-facing MCP tool by default, because it does not render correctly on the production account.
+- Support Workflowy features not exposed via the public API. A feature the **beta** public API offers and production does not must be gated as an explicit, experimental, CLI-only opt-in with the beta-only caveat documented, and never wired into a production-facing MCP tool by default, because it does not render correctly on a production account. Native mirrors were such a feature from 2026-07-22 until production gained them; measured on 2026-12-04 they work on production, so `create_mirror` makes them by default and no request goes to the beta host. The rule stands for the next beta-only feature: promote it only on a production measurement, recorded with its date.
 - Compromise security for convenience.
 - Inline the same orchestration in both binaries when it can be lifted to `workflows.rs` / `aggregation.rs` / `audit.rs`.
 - Ship a rule that isn't pinned by a test if a pin test is feasible.
