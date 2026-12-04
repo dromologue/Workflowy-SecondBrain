@@ -8155,7 +8155,7 @@ mod tests {
         let server = new_test_server();
         // Pre-populate the name index with a canonical that lives
         // outside the walked subtree.
-        let canonical_uuid = "cf07501e-4e1a-4914-b3a3-0157006680ad";
+        let canonical_uuid = "0f1e2d3c-4b5a-4968-8778-5a6b7c8d9e0f";
         server.name_index.ingest(&[crate::types::WorkflowyNode {
             id: canonical_uuid.to_string(),
             name: "Specification without accountability".to_string(),
@@ -8164,7 +8164,7 @@ mod tests {
         }]);
         // Simulate a walked node set that contains only the mirror.
         let walked = vec![crate::types::WorkflowyNode {
-            id: "e696eddf-8f32-46d5-8ecd-ff0df2dc1c5e".to_string(),
+            id: "7e8f9a0b-1c2d-4e3f-9a4b-2b3c4d5e6f70".to_string(),
             name: "Specification without accountability".to_string(),
             description: Some(format!("mirror_of: {}", canonical_uuid)),
             parent_id: Some("3c4d5e6f-7081-4b9c-8d0e-2f3a4b5c6d7e".to_string()),
@@ -8191,9 +8191,9 @@ mod tests {
     #[test]
     fn audit_legacy_path_still_flags_broken_when_cross_scope_resolve_disabled() {
         let walked = vec![crate::types::WorkflowyNode {
-            id: "e696eddf-8f32-46d5-8ecd-ff0df2dc1c5e".to_string(),
+            id: "7e8f9a0b-1c2d-4e3f-9a4b-2b3c4d5e6f70".to_string(),
             name: "Specification without accountability".to_string(),
-            description: Some("mirror_of: cf07501e-4e1a-4914-b3a3-0157006680ad".to_string()),
+            description: Some("mirror_of: 0f1e2d3c-4b5a-4968-8778-5a6b7c8d9e0f".to_string()),
             parent_id: Some("3c4d5e6f-7081-4b9c-8d0e-2f3a4b5c6d7e".to_string()),
             ..Default::default()
         }];

@@ -1176,13 +1176,13 @@ mod tests {
     #[test]
     fn lookup_entry_by_id_returns_ingested_entry() {
         let idx = NameIndex::new();
-        let id = "cf07501e-4e1a-4914-b3a3-0157006680ad";
-        idx.ingest(&[node(id, "How we Lead — Specification without accountability", None)]);
+        let id = "0f1e2d3c-4b5a-4968-8778-5a6b7c8d9e0f";
+        idx.ingest(&[node(id, "Region A — specification without accountability", None)]);
         let hit = idx.lookup_entry_by_id(id).expect("ingested id must resolve");
         assert_eq!(hit.node_id, id);
         assert_eq!(
             hit.name,
-            "How we Lead — Specification without accountability"
+            "Region A — specification without accountability"
         );
     }
 
@@ -1198,7 +1198,7 @@ mod tests {
     #[test]
     fn lookup_entry_by_id_returns_none_after_invalidate() {
         let idx = NameIndex::new();
-        let id = "cf07501e-4e1a-4914-b3a3-0157006680ad";
+        let id = "0f1e2d3c-4b5a-4968-8778-5a6b7c8d9e0f";
         idx.ingest(&[node(id, "Name", None)]);
         idx.invalidate_node(id);
         assert!(idx.lookup_entry_by_id(id).is_none());
