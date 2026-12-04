@@ -2379,10 +2379,13 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
             let findings = workflowy_mcp_server::audit::audit_mirrors_with_external(
                 &all_nodes, &external,
             );
+            let native = workflowy_mcp_server::audit::count_native_mirrors(&all_nodes);
             if cli.json {
                 let mut payload = serde_json::Map::new();
                 payload.insert("scope".into(), json!(scope));
                 payload.insert("scanned".into(), json!(all_nodes.len()));
+                payload.insert("native_mirrors".into(), json!(native.native_mirrors));
+                payload.insert("native_origins".into(), json!(native.native_origins));
                 payload.insert("truncated".into(), json!(truncated_any));
                 payload.insert("truncation_reason".into(), json!(top_truncation));
                 payload.insert("chunked".into(), json!(do_chunked));
@@ -2404,19 +2407,23 @@ async fn dispatch(cli: &Cli, client: Arc<WorkflowyClient>) -> Result<(), Box<dyn
                 );
             } else if findings.is_empty() {
                 println!(
-                    "audit-mirrors: scanned {} nodes ({} external canonicals resolved), no findings",
+                    "audit-mirrors: scanned {} nodes ({} external canonicals resolved; {} native mirrors, {} native origins, not classified), no findings",
                     all_nodes.len(),
-                    external.len()
+                    external.len(),
+                    native.native_mirrors,
+                    native.native_origins
                 );
             } else {
                 for f in &findings {
                     println!("{} {} \"{}\" -> {}", f.status, f.node_id, f.name, f.issue);
                 }
                 println!(
-                    "---\n{} findings across {} nodes ({} external canonicals resolved)",
+                    "---\n{} findings across {} nodes ({} external canonicals resolved; {} native mirrors, {} native origins, not classified)",
                     findings.len(),
                     all_nodes.len(),
-                    external.len()
+                    external.len(),
+                    native.native_mirrors,
+                    native.native_origins
                 );
             }
         }

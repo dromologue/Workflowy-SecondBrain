@@ -2380,6 +2380,11 @@ pub fn extract_unresolved_mirror_targets(nodes: &[WorkflowyNode]) -> Vec<String>
     let mut targets: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for node in nodes {
+        // A native mirror or origin is never classified, so its marker
+        // (inherited, for a mirror) needs no canonical resolved for it.
+        if node.is_native_mirror() || node.has_native_mirrors() {
+            continue;
+        }
         let desc = node.description.as_deref().unwrap_or("");
         if let Some(target) = extract_marker(desc, "mirror_of:") {
             let t = target.to_lowercase();

@@ -419,6 +419,19 @@ pub struct WorkflowyNode {
     pub priority: Option<i64>,
 }
 
+impl WorkflowyNode {
+    /// True when this node is a native mirror: its name and note are its
+    /// origin's, read through it.
+    pub fn is_native_mirror(&self) -> bool {
+        self.data.as_ref().is_some_and(NodeData::is_native_mirror)
+    }
+
+    /// True when this node is the origin of at least one native mirror.
+    pub fn has_native_mirrors(&self) -> bool {
+        self.data.as_ref().is_some_and(NodeData::has_native_mirrors)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeWithPath {
     pub node: WorkflowyNode,

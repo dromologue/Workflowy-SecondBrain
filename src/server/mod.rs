@@ -4913,7 +4913,7 @@ impl WorkflowyMcpServer {
     /// `root_id` open for narrower or wider scopes. The default comes from
     /// `defaults::default_review_root()` (the `WORKFLOWY_REVIEW_ROOT` env var;
     /// shared with the CLI). No hardcoded node ID.
-    #[tool(description = "Audit canonical_of: / mirror_of: markers across a subtree per the wflow Mirror Discipline convention. Reports BROKEN (mirror_of UUID does not resolve in scope OR in the persistent name index), DRIFTED (mirror name diverges from canonical's), ORPHAN (claimed canonical lacks a canonical_of: marker), and LONELY (canonical_of marker present but no mirrors point at it). When root_id is omitted the default scope is the WORKFLOWY_REVIEW_ROOT env node; if that env var is unset the call errors asking for an explicit root_id. The scope is walked in chunks (one per direct child of the root) to avoid the 10 000-node walk cap on large pillars. Canonical resolution widens to the name index by default so cross-pillar mirrors don't false-positive as BROKEN (Fix A for the 2026-05-16 weekly-synthesis report). Pass chunked=false to force a single walk; pass cross_scope_resolve=false to restore the legacy in-scope-only classifier. Returns a JSON object with scope, scanned count, truncated flag, per-chunk envelope (when chunked), and findings array.")]
+    #[tool(description = "Audit canonical_of: / mirror_of: markers across a subtree per the wflow Mirror Discipline convention. Reports BROKEN (mirror_of UUID does not resolve in scope OR in the persistent name index), DRIFTED (mirror name diverges from canonical's), ORPHAN (claimed canonical lacks a canonical_of: marker), and LONELY (canonical_of marker present but no mirrors point at it). When root_id is omitted the default scope is the WORKFLOWY_REVIEW_ROOT env node; if that env var is unset the call errors asking for an explicit root_id. The scope is walked in chunks (one per direct child of the root) to avoid the 10 000-node walk cap on large pillars. Canonical resolution widens to the name index by default so cross-pillar mirrors don't false-positive as BROKEN (Fix A for the 2026-05-16 weekly-synthesis report). Pass chunked=false to force a single walk; pass cross_scope_resolve=false to restore the legacy in-scope-only classifier. Native Workflowy mirrors and their origins are counted (native_mirrors, native_origins) and never classified: a native mirror is one node shown twice, so none of the four findings can be true of it. Returns a JSON object with scope, scanned count, native_mirrors, native_origins, truncated flag, per-chunk envelope (when chunked), and findings array.")]
     async fn audit_mirrors(
         &self,
         Parameters(params): Parameters<AuditMirrorsParams>,
@@ -4976,10 +4976,13 @@ impl WorkflowyMcpServer {
             std::collections::HashMap::new()
         };
         let findings = crate::audit::audit_mirrors_with_external(&outcome.nodes, &external);
+        let native = crate::audit::count_native_mirrors(&outcome.nodes);
 
         let mut payload = serde_json::Map::new();
         payload.insert("scope".into(), json!(root));
         payload.insert("scanned".into(), json!(outcome.nodes.len()));
+        payload.insert("native_mirrors".into(), json!(native.native_mirrors));
+        payload.insert("native_origins".into(), json!(native.native_origins));
         payload.insert("truncated".into(), json!(outcome.truncated));
         payload.insert("truncation_reason".into(), json!(outcome.truncation_reason));
         payload.insert("chunked".into(), json!(chunked));
@@ -8238,6 +8241,7 @@ mod tests {
         let server_src = include_str!("mod.rs");
         for needle in &[
             "crate::audit::audit_mirrors_with_external(",
+            "crate::audit::count_native_mirrors(&outcome",
             "crate::audit::build_review(",
         ] {
             assert!(
@@ -8248,6 +8252,7 @@ mod tests {
         let cli_src = include_str!("../bin/wflow_do.rs");
         for needle in &[
             "audit_mirrors_with_external(",
+            "audit::count_native_mirrors(&all_nodes",
             "build_review(",
         ] {
             assert!(

@@ -170,6 +170,30 @@ pub struct ExternalCanonical {
     pub has_canonical_marker: Option<bool>,
 }
 
+/// Native mirrors and their origins in a scanned node set. `audit_mirrors`
+/// reports these as counts and never classifies them: a native mirror is
+/// one node shown twice, so it cannot drift, cannot lose its canonical and
+/// needs no marker, and none of BROKEN, DRIFTED, ORPHAN or LONELY can be
+/// true of it. A node that is both (an origin whose mirror is itself
+/// mirrored) counts once on each side.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct NativeMirrorCounts {
+    /// Nodes carrying `data.mirror.origin_id`.
+    pub native_mirrors: usize,
+    /// Nodes carrying a non-empty `data.mirror.mirror_ids`.
+    pub native_origins: usize,
+}
+
+/// Count the native mirrors and origins in `nodes`. Shared by the MCP
+/// `audit_mirrors` handler and `wflow-do audit-mirrors`, so both report
+/// the same numbers.
+pub fn count_native_mirrors(nodes: &[WorkflowyNode]) -> NativeMirrorCounts {
+    NativeMirrorCounts {
+        native_mirrors: nodes.iter().filter(|n| n.is_native_mirror()).count(),
+        native_origins: nodes.iter().filter(|n| n.has_native_mirrors()).count(),
+    }
+}
+
 /// Backward-compatible shim: audit a node set treating the slice as
 /// both the walk scope **and** the resolution scope. Equivalent to
 /// `audit_mirrors_with_external(nodes, &HashMap::new())`. Cross-scope
@@ -216,6 +240,15 @@ pub fn audit_mirrors_with_external(
     let mut mirrors_by_target: HashMap<String, Vec<String>> = HashMap::new();
     let mut findings = Vec::new();
     for n in nodes {
+        // Native mirrors and origins are counted, never classified (see
+        // `NativeMirrorCounts`). A native mirror reads its origin's note,
+        // so it would otherwise inherit the origin's `mirror_of:` or
+        // `canonical_of:` marker and be judged as a second copy of it; an
+        // origin's mirrors are native, so it is never LONELY. Origins stay
+        // in `by_id`, so a convention mirror pointing at one still resolves.
+        if n.is_native_mirror() || n.has_native_mirrors() {
+            continue;
+        }
         let desc = n.description.as_deref().unwrap_or("");
         if extract_marker(desc, "canonical_of:").is_some() {
             canonical_targets.insert(n.id.to_lowercase());
@@ -776,5 +809,63 @@ mod tests {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 4, 26).unwrap();
         let report = build_review(&nodes, 90, today, 1_745_000_000, "");
         assert!(report.source_moc_reuse.is_empty());
+    }
+
+    fn native(mut n: WorkflowyNode, origin_id: Option<&str>, mirror_ids: &[&str]) -> WorkflowyNode {
+        n.data = Some(crate::types::NodeData {
+            mirror: Some(crate::types::MirrorLink {
+                origin_id: origin_id.map(String::from),
+                mirror_ids: if mirror_ids.is_empty() {
+                    None
+                } else {
+                    Some(mirror_ids.iter().map(|s| s.to_string()).collect())
+                },
+            }),
+            ..Default::default()
+        });
+        n
+    }
+
+    /// A native mirror reads its origin's name and note, so a mirror of a
+    /// convention node arrives carrying that node's `mirror_of:` marker and
+    /// a mirror of a canonical arrives carrying `canonical_of:`. Neither is
+    /// classified, and an origin with only native mirrors is not LONELY;
+    /// both are counted instead.
+    #[test]
+    fn native_mirrors_and_origins_are_counted_never_classified() {
+        let nodes = vec![
+            // Origin: a marked canonical whose only mirrors are native.
+            native(node("origin-1", "Claim", Some("canonical_of: lead")), None, &["nm-1"]),
+            // Its native mirror: same name and note, read through.
+            native(node("nm-1", "Claim", Some("canonical_of: lead")), Some("origin-1"), &[]),
+            // A native mirror of a convention mirror whose canonical is
+            // nowhere: it inherits `mirror_of:missing-canon`.
+            native(node("nm-2", "Other", Some("mirror_of: missing-canon")), Some("conv-x"), &[]),
+        ];
+        assert!(
+            audit_mirrors(&nodes).is_empty(),
+            "native mirrors and origins must never be BROKEN, DRIFTED, ORPHAN or LONELY: {:?}",
+            audit_mirrors(&nodes)
+        );
+        assert_eq!(
+            count_native_mirrors(&nodes),
+            NativeMirrorCounts { native_mirrors: 2, native_origins: 1 }
+        );
+    }
+
+    /// Skipping native nodes must not hide the convention around them: a
+    /// convention mirror pointing at an origin still resolves against it,
+    /// and a broken convention mirror beside native ones is still BROKEN.
+    #[test]
+    fn convention_findings_survive_alongside_native_mirrors() {
+        let nodes = vec![
+            native(node("origin-1", "Claim", Some("canonical_of: lead")), None, &["nm-1"]),
+            node("conv-1", "Claim #build", Some("mirror_of: origin-1")),
+            node("conv-2", "Lost", Some("mirror_of: nowhere-at-all")),
+        ];
+        let findings = audit_mirrors(&nodes);
+        assert_eq!(findings.len(), 1, "only the broken convention mirror: {findings:?}");
+        assert_eq!(findings[0].status, "BROKEN");
+        assert_eq!(findings[0].node_id, "conv-2");
     }
 }
